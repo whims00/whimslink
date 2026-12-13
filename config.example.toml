@@ -7,6 +7,11 @@
 host = "0.0.0.0"
 port = 2333
 password = "change-me-to-something-long"
+# Host/IP shown in the startup links (http://<public_host>:<port>). Leave
+# empty to auto-detect the VPS's public address; set this on NAT/Pterodactyl
+# hosts where the container's own address is private and unreachable from
+# outside. Env override: WHIMSLINK_PUBLIC_HOST.
+public_host = ""
 
 [sources.youtube]
 enabled = true

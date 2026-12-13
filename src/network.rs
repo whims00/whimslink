@@ -128,6 +128,148 @@ fn unix_timestamp_ms() -> u128 {
         .unwrap_or_default()
 }
 
+/// True for an address a remote client could actually dial: not loopback,
+/// private (RFC1918/CGNAT/ULA), link-local, multicast or unspecified.
+/// (`IpAddr::is_global` is still unstable, hence the manual range checks.)
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            !v4.is_unspecified()
+                && !v4.is_loopback()
+                && !v4.is_private()
+                && !v4.is_link_local()
+                && !v4.is_multicast()
+                && !v4.is_broadcast()
+                && a != 0
+                // 100.64.0.0/10: shared/CGNAT space, not reachable from outside.
+                && !(a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            !v6.is_unspecified()
+                && !v6.is_loopback()
+                && !v6.is_unique_local()
+                && !v6.is_unicast_link_local()
+                && !v6.is_multicast()
+        }
+    }
+}
+
+fn url_host(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V6(v6) => format!("[{v6}]"),
+        IpAddr::V4(v4) => v4.to_string(),
+    }
+}
+
+/// Normalises a user-supplied public host (config/env) for display in a URL:
+/// drops any scheme, path and port (the configured server port is appended
+/// by the caller) and brackets bare IPv6 literals.
+pub fn format_url_host(raw: &str) -> String {
+    let mut host = raw.trim();
+    if let Some(rest) = host
+        .strip_prefix("https://")
+        .or_else(|| host.strip_prefix("http://"))
+    {
+        host = rest;
+    }
+    host = host.split('/').next().unwrap_or(host).trim();
+    if host.starts_with('[') {
+        // Bracketed IPv6, possibly with a :port suffix.
+        let end = host.find(']').map(|i| i + 1).unwrap_or(host.len());
+        return host[..end].to_string();
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return match host.parse::<IpAddr>().unwrap() {
+            IpAddr::V6(v6) => format!("[{}]", v6),
+            IpAddr::V4(v4) => v4.to_string(),
+        };
+    }
+    // Hostname (or IPv4) with an optional :port suffix.
+    match host.rsplit_once(':') {
+        Some((name, port)) if !name.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+            name.to_string()
+        }
+        _ => host.to_string(),
+    }
+}
+
+/// The (kind, url-host) pairs printed at startup.
+///
+/// On a wildcard bind the point of the log lines is a link someone *else* can
+/// use, so a public address always wins and loopback/LAN are only fallbacks
+/// when no public address can be determined (e.g. a laptop on a home LAN).
+/// An explicit `public_override` beats everything: on Pterodactyl/NAT hosts
+/// the VPS address often isn't visible from inside the container at all.
+pub fn advertised_hosts(
+    bind_host: &str,
+    public_override: &str,
+    detected_public: Option<IpAddr>,
+) -> Vec<(&'static str, String)> {
+    let public_override = public_override.trim();
+    if !public_override.is_empty() {
+        return vec![("public", format_url_host(public_override))];
+    }
+    match bind_host {
+        "0.0.0.0" | "::" => {
+            let ipv6 = bind_host == "::";
+            let local = outbound_local_ip(ipv6).filter(|ip| !ip.is_loopback());
+            let public = detected_public
+                .filter(|ip| is_public_ip(*ip) && ip.is_ipv6() == ipv6)
+                .or_else(|| local.filter(|ip| is_public_ip(*ip)));
+            if let Some(ip) = public {
+                return vec![("public", url_host(ip))];
+            }
+            let mut hosts = vec![("local", url_host(if ipv6 {
+                IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+            } else {
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            }))];
+            if let Some(ip) = local {
+                hosts.push(("LAN", url_host(ip)));
+            }
+            hosts
+        }
+        host => vec![("configured", format_url_host(host))],
+    }
+}
+
+/// Best-effort public (egress) IP lookup, used only for the startup log
+/// lines when no override/global interface address is available — the
+/// common case behind NAT/Pterodactyl, where the container's own address
+/// is private and useless to anyone connecting from outside. Never blocks
+/// startup for long and never fails startup: `None` just means "unknown".
+pub async fn public_ip() -> Option<IpAddr> {
+    let client = Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .ok()?;
+    // Cloudflare's trace endpoint replies with `ip=<addr>` among other lines.
+    if let Ok(resp) = client.get("https://www.cloudflare.com/cdn-cgi/trace").send().await {
+        if resp.status().is_success() {
+            if let Ok(body) = resp.text().await {
+                if let Some(ip) = parse_cloudflare_trace_ip(&body) {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    // Fallback echo service (IPv4 only, plain-text reply).
+    let resp = client.get("https://api.ipify.org").send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.text().await.ok()?;
+    body.trim().parse::<IpAddr>().ok().filter(|ip| is_public_ip(*ip))
+}
+
+fn parse_cloudflare_trace_ip(body: &str) -> Option<IpAddr> {
+    body.lines()
+        .find_map(|line| line.strip_prefix("ip="))
+        .and_then(|value| value.trim().parse::<IpAddr>().ok())
+        .filter(|ip| is_public_ip(*ip))
+}
+
 pub fn outbound_local_ip(ipv6: bool) -> Option<IpAddr> {
     let (bind_address, target_address) = if ipv6 {
         ("[::]:0", "[2606:4700:4700::1111]:53")
@@ -284,6 +426,56 @@ fn rating(download_mbps: f64) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_public_and_private_addresses() {
+        let public = |s: &str| is_public_ip(s.parse().unwrap());
+        assert!(public("203.0.113.10"));
+        assert!(public("2606:4700:4700::1111"));
+        assert!(!public("127.0.0.1"));
+        assert!(!public("192.168.1.5"));
+        assert!(!public("10.0.0.5"));
+        assert!(!public("172.17.0.2")); // typical container/Docker address
+        assert!(!public("100.64.1.1")); // CGNAT
+        assert!(!public("169.254.1.1"));
+        assert!(!public("::1"));
+        assert!(!public("fd00::1"));
+        assert!(!public("fe80::1"));
+    }
+
+    #[test]
+    fn formats_user_supplied_public_hosts_for_urls() {
+        assert_eq!(format_url_host("203.0.113.10"), "203.0.113.10");
+        assert_eq!(format_url_host("node.example.com"), "node.example.com");
+        assert_eq!(format_url_host("http://node.example.com:2333/"), "node.example.com");
+        assert_eq!(format_url_host("node.example.com:2333"), "node.example.com");
+        assert_eq!(format_url_host("2001:db8::1"), "[2001:db8::1]");
+        assert_eq!(format_url_host("[2001:db8::1]:2333"), "[2001:db8::1]");
+    }
+
+    #[test]
+    fn parses_cloudflare_trace_ip() {
+        let body = "fl=123\nh=www.cloudflare.com\nip=203.0.113.10\nloc=AU\n";
+        assert_eq!(
+            parse_cloudflare_trace_ip(body),
+            Some("203.0.113.10".parse().unwrap())
+        );
+        assert_eq!(parse_cloudflare_trace_ip("ip=192.168.1.5\n"), None);
+        assert_eq!(parse_cloudflare_trace_ip("no ip here"), None);
+    }
+
+    #[test]
+    fn advertised_hosts_prefer_an_explicit_public_host() {
+        assert_eq!(
+            advertised_hosts("0.0.0.0", "vps.example.com", None),
+            vec![("public", "vps.example.com".to_string())]
+        );
+        // A specific bind host is shown as configured, unbracketed IPv6 aside.
+        assert_eq!(
+            advertised_hosts("2001:db8::5", "", None),
+            vec![("configured", "[2001:db8::5]".to_string())]
+        );
+    }
 
     #[test]
     fn rates_download_speed_at_each_threshold() {

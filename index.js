@@ -34,7 +34,7 @@ const API_BASE = (process.env.WHIMSLINK_API_BASE || "https://api.github.com").re
 const checkMinutes = Number(process.env.WHIMSLINK_UPDATE_MINUTES || 10);
 const CHECK_MS = Math.max(1000, (checkMinutes > 0 ? checkMinutes : 10) * 60 * 1000);
 const AUTO_UPDATE = process.env.WHIMSLINK_AUTO_UPDATE !== "false";
-const TOKEN = process.env.GITHUB_TOKEN || ""; // only needed for a private repo
+const TOKEN = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || ""; // only needed for a private repo
 
 const WIN = process.platform === "win32";
 // Asset names published by .github/workflows/release.yml. Keep in sync.
@@ -84,7 +84,9 @@ function get(url, accept, redirectsLeft = 10) {
       res.on("data", (c) => chunks.push(c));
       res.on("end", () => {
         if (res.statusCode < 200 || res.statusCode >= 300) {
-          reject(new Error(`${res.statusCode} ${res.statusMessage} (${url})`));
+          const err = new Error(`${res.statusCode} ${res.statusMessage} (${url})`);
+          err.statusCode = res.statusCode;
+          reject(err);
         } else {
           resolve(Buffer.concat(chunks));
         }
@@ -97,8 +99,26 @@ function get(url, accept, redirectsLeft = 10) {
 }
 
 async function latestRelease() {
-  const buf = await get(`${API_BASE}/repos/${REPO}/releases/latest`, "application/vnd.github+json");
-  return JSON.parse(buf.toString("utf8"));
+  try {
+    const buf = await get(`${API_BASE}/repos/${REPO}/releases/latest`, "application/vnd.github+json");
+    return JSON.parse(buf.toString("utf8"));
+  } catch (e) {
+    // GitHub answers 404 (not 401/403) for a private repo when the request
+    // is unauthenticated, and likewise when a repo has no release at all.
+    // Retrying either case every 5s changes nothing: surface why instead.
+    if (e.statusCode === 404) {
+      const hint = TOKEN
+        ? `a token was supplied but it cannot see ${REPO} (check it has Contents:read on this repo) or the repo has no "latest" release yet (check the Actions tab for a successful release run)`
+        : `no GITHUB_TOKEN is set on this server, so a private repo looks exactly like a missing one — either set GITHUB_TOKEN to a fine-grained PAT with Contents:read on ${REPO}, or make the repo public`;
+      const err = new Error(
+        `404 on releases/latest: ${hint}`
+      );
+      err.statusCode = 404;
+      err.fatal = true; // deterministic: don't burn the 5-retry loop on it
+      throw err;
+    }
+    throw e;
+  }
 }
 
 async function getAsset(release, name) {
@@ -226,6 +246,7 @@ function stopChild() {
 
 // ---- updating ----
 let busy = false;
+let updateFatal = false;
 async function checkForUpdate(initial) {
   if (busy) return;
   busy = true;
@@ -254,6 +275,7 @@ async function checkForUpdate(initial) {
       start();
     }
   } catch (e) {
+    if (e.fatal) updateFatal = true;
     log("update failed:", e.message);
     try { fs.unlinkSync(BIN_NEW); } catch { /* nothing downloaded */ }
     if (updating) {
@@ -291,8 +313,10 @@ for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
     for (let attempt = 1; ; attempt++) {
       await checkForUpdate(true);
       if (fs.existsSync(BIN)) break;
-      if (attempt >= 5) {
-        log("nothing installed and the download keeps failing, exiting");
+      if (updateFatal || attempt >= 5) {
+        log(updateFatal
+          ? "nothing installed and the 404 above will not fix itself by retrying, exiting"
+          : "nothing installed and the download keeps failing, exiting");
         process.exit(1);
       }
       log(`retrying download in 5s (attempt ${attempt + 1}/5)`);

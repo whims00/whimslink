@@ -79,27 +79,23 @@ async fn main() {
         logger::generated_password_notice(&password, config::CONFIG_PATH);
     }
     let password_hint: String = config.server.password.chars().take(5).collect();
-    let hosts = match config.server.host.as_str() {
-        "0.0.0.0" => {
-            let mut hosts = vec![("local", "127.0.0.1".to_string())];
-            if let Some(ip) = network::outbound_local_ip(false).filter(|ip| !ip.is_loopback()) {
-                hosts.push(("LAN", ip.to_string()));
-            }
-            hosts
-        }
-        "::" => {
-            let mut hosts = vec![("local", "[::1]".to_string())];
-            if let Some(ip) = network::outbound_local_ip(true).filter(|ip| !ip.is_loopback()) {
-                hosts.push(("LAN", format!("[{ip}]")));
-            }
-            hosts
-        }
-        host if host.contains(':') && !host.starts_with('[') => {
-            vec![("configured", format!("[{host}]"))]
-        }
-        host => vec![("configured", host.to_string())],
+    // Startup links should be ones a remote client can actually use: on a
+    // VPS that is the public address, not 127.0.0.1 or the container/LAN IP.
+    // Auto-detection is a short best-effort lookup, skipped entirely when a
+    // public host is configured explicitly (server.public_host /
+    // WHIMSLINK_PUBLIC_HOST) or the bind host is a specific address.
+    let wildcard_bind = matches!(config.server.host.as_str(), "0.0.0.0" | "::");
+    let detected_public = if wildcard_bind && config.server.public_host.trim().is_empty() {
+        network::public_ip().await
+    } else {
+        None
     };
-    for (kind, host) in hosts {
+    let hosts = network::advertised_hosts(
+        &config.server.host,
+        &config.server.public_host,
+        detected_public,
+    );
+    for (kind, host) in &hosts {
         info!(
             tag = "connection",
             "HTTP ({kind}): http://{host}:{}", config.server.port
@@ -300,6 +296,18 @@ async fn main() {
         tag = "http",
         "Dashboard available at http://127.0.0.1:{}/.", state.config.server.port
     );
+    // Under the local line, the address other people (e.g. a bot connecting
+    // to this node on a VPS) should actually use — only when one was found
+    // or configured, so loopback-only setups don't print it twice.
+    if let Some((kind, host)) = hosts.first() {
+        if (*kind == "public" || *kind == "configured") && host != "127.0.0.1" {
+            info!(
+                tag = "http",
+                "Dashboard available at http://{}:{}/ :D (public/VPS address — use this one from outside this machine)",
+                host, state.config.server.port
+            );
+        }
+    }
     info!(
         tag = "boot",
         ok = true,

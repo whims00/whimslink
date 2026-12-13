@@ -30,6 +30,9 @@ pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub password: String,
+    /// Host/IP printed in the startup links instead of the machine's own
+    /// (often private/container) address. Empty = auto-detect.
+    pub public_host: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -184,6 +187,7 @@ impl Default for ServerConfig {
             host: "0.0.0.0".into(),
             port: 2333,
             password: String::new(),
+            public_host: String::new(),
         }
     }
 }
@@ -356,6 +360,9 @@ impl Config {
                 .trim()
                 .parse()
                 .map_err(|_| format!("PORT is not a valid port: {v}"))?;
+        }
+        if let Some(v) = env("WHIMSLINK_PUBLIC_HOST") {
+            self.server.public_host = v;
         }
         if let Some(v) = env("WHIMSLINK_PASSWORD") {
             self.server.password = v;
