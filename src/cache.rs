@@ -367,8 +367,16 @@ impl CircuitBreaker {
         }
     }
 
+    /// Side-effect-free peek for stats reporting. Must never call `permit()`:
+    /// that would claim the single half-open probe and, if the caller never
+    /// sends a request, leave `probing` set forever with every other
+    /// caller locked out (breaker_open() in /stats did exactly this).
     pub fn is_open(&self) -> bool {
-        self.permit() == BreakerPermit::Open
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match state.opened_at {
+            None => false,
+            Some(opened) => opened.elapsed() < self.cooldown || state.probing,
+        }
     }
 }
 
@@ -590,6 +598,22 @@ mod tests {
         assert_eq!(breaker.permit(), BreakerPermit::Open);
         breaker.record_success();
         assert_eq!(breaker.permit(), BreakerPermit::Allowed);
+    }
+
+    #[test]
+    fn breaker_is_open_peek_does_not_consume_the_probe() {
+        // /stats polls is_open() every few seconds; if that claimed the
+        // half-open probe, the breaker would stay locked forever.
+        let breaker = CircuitBreaker::new(1, Duration::from_millis(40));
+        breaker.record_failure();
+        assert!(breaker.is_open());
+        std::thread::sleep(Duration::from_millis(60));
+        for _ in 0..5 {
+            assert!(!breaker.is_open());
+        }
+        assert_eq!(breaker.permit(), BreakerPermit::Probe);
+        breaker.record_failure();
+        assert!(breaker.is_open());
     }
 
     #[test]

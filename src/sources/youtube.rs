@@ -378,34 +378,56 @@ impl YoutubeSource {
         }
         let request = request.json(body);
 
+        // The breaker records one outcome per post_json call (after retries),
+        // for every caller - not only the half-open probe. Recording only
+        // probe outcomes meant failures accumulated forever (any 6 unhappy
+        // searches ever, not 6 in a row, opened the breaker), and a probe
+        // that failed via the non-retryable-status path below never cleared
+        // `probing`, locking every other caller out permanently. The search
+        // slot is also taken before the permit check and released before
+        // every sleep, so queued callers cannot hold slots while backing off
+        // (which left freeSlots pinned at 0 under load).
+        // The permit is taken ONCE per call, before the retry loop. Taking
+        // it per attempt strands the probe: the prober's own retry sees
+        // `probing == true`, reports Open, and bails without recording an
+        // outcome - the breaker then never recovers. Every exit path after
+        // taking the permit records exactly one outcome.
+        let mut slot = Some(
+            self.searches
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| "YouTube search is shutting down.".to_string())?,
+        );
+        if self.breaker.permit() == BreakerPermit::Open {
+            return Err("YouTube search is temporarily unavailable (circuit open).".into());
+        }
+
         let mut last_error = String::from("YouTube search failed.");
+        let mut made_attempt = false;
         for attempt in 0..self.attempts {
             if attempt > 0 {
                 tokio::time::sleep(backoff(attempt - 1, 150, MAX_RETRY_DELAY_MS)).await;
+                slot = Some(
+                    self.searches
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| "YouTube search is shutting down.".to_string())?,
+                );
             }
 
             let Some(request) = request.try_clone() else {
+                self.breaker.record_failure();
                 return Err("YouTube search request could not be retried.".into());
             };
-            let permit = match self.breaker.permit() {
-                BreakerPermit::Open => {
-                    return Err("YouTube search is temporarily unavailable (circuit open).".into())
-                }
-                permit => permit,
-            };
-            let _slot = self
-                .searches
-                .acquire()
-                .await
-                .map_err(|_| "YouTube search is shutting down.".to_string())?;
 
             let response = match request.send().await {
                 Ok(response) => response,
                 Err(error) => {
                     last_error = format!("could not reach YouTube search: {error}");
-                    if permit == BreakerPermit::Probe {
-                        self.breaker.record_failure();
-                    }
+                    made_attempt = true;
+                    slot = None;
                     continue;
                 }
             };
@@ -420,14 +442,14 @@ impl YoutubeSource {
                     .unwrap_or(MAX_RETRY_DELAY_MS)
                     .min(MAX_RETRY_DELAY_MS);
                 drop(response);
-                if permit == BreakerPermit::Probe {
-                    self.breaker.record_failure();
-                }
                 last_error = format!("YouTube search returned HTTP {status}.");
+                made_attempt = true;
+                slot = None;
                 tokio::time::sleep(Duration::from_millis(retry_after)).await;
                 continue;
             }
             if !status.is_success() {
+                self.breaker.record_failure();
                 return Err(format!("YouTube search returned HTTP {status}."));
             }
 
@@ -435,19 +457,16 @@ impl YoutubeSource {
                 Ok(payload) => payload,
                 Err(error) => {
                     last_error = format!("YouTube search returned invalid JSON: {error}");
-                    if permit == BreakerPermit::Probe {
-                        self.breaker.record_failure();
-                    }
+                    made_attempt = true;
+                    slot = None;
                     continue;
                 }
             };
-            if permit == BreakerPermit::Probe {
-                self.breaker.record_success();
-            }
+            self.breaker.record_success();
             return Ok(payload);
         }
 
-        if self.breaker.permit() == BreakerPermit::Allowed {
+        if made_attempt {
             self.breaker.record_failure();
         }
         Err(last_error)

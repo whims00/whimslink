@@ -26,15 +26,15 @@ use std::{
     process::Stdio,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::{Child, Command},
-    sync::{mpsc, oneshot},
-    time::timeout,
+    sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore},
+    time::{sleep, timeout},
 };
 use tracing::{info, warn};
 
@@ -802,6 +802,8 @@ struct Pipeline {
     stderr: Arc<Mutex<String>>,
     /// Why the native YouTube downloader gave up, if it did.
     feed_error: Arc<Mutex<String>>,
+    /// Holds this pipeline's concurrency slot until the pipeline is dropped.
+    _slot: Option<OwnedSemaphorePermit>,
 }
 
 /// How audio gets into ffmpeg.
@@ -864,6 +866,59 @@ impl Pipeline {
     }
 }
 
+/// Spawns a child process, retrying briefly on EAGAIN/EINTR. Under a burst
+/// of hundreds of simultaneous players the OS process table can be
+/// momentarily full even below the configured stream limit; failing the
+/// track instantly (`Resource temporarily unavailable (os error 35)`) was
+/// the usual result, while a few hundred ms of backoff lets slots free up.
+async fn spawn_with_retry(
+    mut spawn: impl FnMut() -> std::io::Result<Child>,
+    what: &str,
+) -> Result<Child, String> {
+    let mut waited_ms = 0u64;
+    loop {
+        match spawn() {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) && waited_ms < 4_000 =>
+            {
+                let delay = Duration::from_millis((200 << (waited_ms / 1_000)).min(2_000));
+                waited_ms += delay.as_millis() as u64;
+                sleep(delay).await;
+            }
+            Err(error) => return Err(format!("could not start {what}: {error}")),
+        }
+    }
+}
+
+/// Global cap on simultaneously running audio pipelines. Each pipeline is
+/// an ffmpeg process tree (plus yt-dlp for some modes), so an unbounded
+/// number of players exhausts the OS per-user process/thread limit long
+/// before the machine runs out of CPU. Excess players wait here instead of
+/// failing to spawn; a slot is held for the pipeline's whole lifetime.
+static PIPELINE_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+async fn acquire_pipeline_slot(
+    config: &AudioConfig,
+) -> Result<Option<OwnedSemaphorePermit>, String> {
+    let limit = config.max_concurrent_streams;
+    if limit == 0 {
+        return Ok(None);
+    }
+    let limit = limit.clamp(1, 100_000);
+    let semaphore = PIPELINE_SLOTS.get_or_init(|| Arc::new(Semaphore::new(limit)));
+    match timeout(Duration::from_secs(120), semaphore.clone().acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(Some(permit)),
+        Ok(Err(_)) => Err("audio pipeline slots are closed".to_string()),
+        Err(_) => Err(format!(
+            "timed out waiting for a free audio pipeline slot (limit {limit}); the node is at capacity - raise audio.max_concurrent_streams in config.toml or reduce simultaneous players"
+        )),
+    }
+}
+
 async fn spawn_pipeline(
     track: &Track,
     seek_ms: u64,
@@ -917,6 +972,7 @@ async fn spawn_pipeline(
             ytdlp: None,
             stderr: Arc::new(Mutex::new(String::new())),
             feed_error,
+            _slot: None,
         });
     }
 
@@ -999,9 +1055,7 @@ async fn spawn_pipeline(
         .arg("ogg")
         .arg("pipe:1");
 
-    let mut child = ffmpeg
-        .spawn()
-        .map_err(|error| format!("could not start {}: {error}", config.ffmpeg_path))?;
+    let mut child = spawn_with_retry(|| ffmpeg.spawn(), &config.ffmpeg_path).await?;
 
     let feed_error = Arc::new(Mutex::new(String::new()));
     let mut ytdlp = None;
@@ -1029,9 +1083,7 @@ async fn spawn_pipeline(
                 .arg("-o")
                 .arg("-")
                 .arg(&source);
-            let mut download = download
-                .spawn()
-                .map_err(|error| format!("could not start {}: {error}", config.ytdlp_path))?;
+            let mut download = spawn_with_retry(|| download.spawn(), &config.ytdlp_path).await?;
             let mut output = download
                 .stdout
                 .take()
@@ -1066,6 +1118,7 @@ async fn spawn_pipeline(
         ytdlp,
         stderr,
         feed_error,
+        _slot: None,
     })
 }
 
@@ -1078,6 +1131,12 @@ async fn start_pipeline(
     config: &AudioConfig,
     stream: Option<&StreamSpec>,
 ) -> Result<Pipeline, String> {
+    // One slot for the whole attempt chain, including fallbacks: retrying a
+    // failed mode must never consume a second slot or spawn a second tree.
+    // Acquired lazily below, only for modes that actually spawn processes:
+    // NativeOpus passthrough has no ffmpeg tree, so capping it at the
+    // ffmpeg limit would idle hundreds of players for no resource reason.
+    let mut slot: Option<OwnedSemaphorePermit> = None;
     let source = track
         .uri
         .clone()
@@ -1103,11 +1162,17 @@ async fn start_pipeline(
     };
     let mut failures: Vec<String> = Vec::new();
     for (index, mode) in modes.iter().enumerate() {
+        if *mode != StreamMode::NativeOpus && slot.is_none() {
+            slot = acquire_pipeline_slot(config).await?;
+        }
         let mut pipeline = spawn_pipeline(track, seek_ms, volume, config, *mode, stream).await?;
         let wait = Duration::from_secs(config.start_timeout_seconds.max(1));
         let failure = match timeout(wait, pipeline.events.recv()).await {
             Ok(Some(AudioEvent::Frame(frame))) => {
                 pipeline.pending = Some(frame);
+                // The slot moves into the pipeline and is released when the
+                // pipeline is dropped at track end/stop.
+                pipeline._slot = slot;
                 return Ok(pipeline);
             }
             Ok(Some(AudioEvent::End(error))) => pipeline.error_detail(error),
