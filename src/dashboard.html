@@ -1,0 +1,470 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#000000">
+  <title>WhimsLink · Node</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font: 14px/1.45 Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #000;
+      color: #eef4f3;
+      --panel: #090909;
+      --line: #242424;
+      --muted: #898989;
+      --mint: #72e0b0;
+      --lime: #d1e879;
+      --blue: #82bfff;
+      --violet: #c09bff;
+      --pink: #ff83b7;
+      --amber: #ffc878;
+      --surface-raised: #101413;
+      --line-soft: rgba(180, 218, 202, .11);
+    }
+    * { box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+    body {
+      background: radial-gradient(ellipse at 50% -35%, rgba(52, 118, 91, .16), transparent 58%), #050706;
+    }
+    header {
+      height: 62px; display: flex; align-items: center; justify-content: space-between;
+      padding: 0 clamp(18px, 3.2vw, 48px); border-bottom: 1px solid var(--line-soft);
+      background: rgba(5, 7, 6, .82);
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand-mark {
+      width: 30px; height: 30px; display: grid; place-items: center;
+      border-radius: 10px; color: #08130e; font-weight: 900;
+      background: var(--mint);
+      box-shadow: 0 0 24px rgba(114, 224, 176, .18);
+    }
+    .brand-name { font-size: 13px; font-weight: 750; letter-spacing: .12em; }
+    .brand-sub { margin-top: 1px; color: var(--muted); font-size: 10px; letter-spacing: .13em; }
+    .connection { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: #66716f; }
+    .connection.online .dot { background: var(--mint); }
+    main {
+      width: min(1520px, 100%); height: calc(100% - 62px); margin: 0 auto;
+      padding: 20px clamp(18px, 3.2vw, 48px) 22px;
+    }
+    #login {
+      width: min(390px, 100%); margin: min(11vh, 100px) auto 0; padding: 24px;
+      border: 1px solid var(--line); border-radius: 12px; background: var(--panel);
+    }
+    #login h1 { margin: 0 0 6px; font-size: 20px; }
+    #login p { margin: 0 0 18px; color: var(--muted); }
+    label { display: block; margin-bottom: 7px; color: #b7c5c1; font-size: 12px; }
+    input, button {
+      width: 100%; border: 1px solid var(--line); border-radius: 8px;
+      padding: 11px 12px; color: #eef4f3; background: #080808; font: inherit;
+    }
+    input:focus { outline: 1px solid var(--mint); border-color: var(--mint); }
+    button {
+      margin-top: 12px; color: #080808; font-weight: 750; cursor: pointer;
+      border-color: transparent; background: var(--mint);
+    }
+    button:hover { filter: brightness(1.06); }
+    #login-error { min-height: 20px; margin-top: 10px; color: #ff9a9a; font-size: 12px; }
+    #dashboard { display: none; height: 100%; grid-template-rows: 38px 96px minmax(0, 1fr) 68px; gap: 16px; }
+    #dashboard.active { display: grid; }
+    .toolbar { display: flex; align-items: center; justify-content: space-between; min-width: 0; }
+    .eyebrow { display: flex; align-items: center; gap: 9px; color: #d7e4df; font-size: 11px; font-weight: 750; letter-spacing: .13em; text-transform: uppercase; }
+    .eyebrow::before { width: 7px; height: 7px; border-radius: 50%; background: var(--mint); box-shadow: 0 0 12px rgba(114, 224, 176, .7); content: ""; }
+    .toolbar-right { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 11px; }
+    .toolbar button {
+      width: auto; min-height: 34px; margin: 0; padding: 6px 12px;
+      color: #dce7e2; background: var(--surface-raised); border: 1px solid var(--line-soft);
+      border-radius: 9px; font-size: 11px; transition: background .15s, border-color .15s, transform .15s;
+    }
+    .toolbar button:hover { border-color: rgba(114, 224, 176, .42); background: #141a17; filter: none; }
+    .toolbar button:active { transform: translateY(1px); }
+    .toolbar button:focus-visible { outline: 1px solid var(--mint); outline-offset: 2px; }
+    .toolbar .control-label { margin: 0 0 0 3px; color: var(--muted); font-size: 10px; white-space: nowrap; }
+    .interval-control { display: flex; align-items: center; gap: 5px; padding: 3px; border: 1px solid var(--line-soft); border-radius: 10px; background: #080b0a; }
+    .toolbar .interval-button { width: 28px; min-width: 28px; min-height: 28px; padding: 0; border: 0; border-radius: 7px; color: var(--mint); font-size: 18px; line-height: 1; }
+    .toolbar .interval-button:disabled { color: #525c57; cursor: default; }
+    .toolbar .interval-button:disabled:hover { border-color: transparent; background: transparent; }
+    .interval-value { min-width: 64px; color: #e5eeea; font-size: 11px; font-variant-numeric: tabular-nums; text-align: center; white-space: nowrap; }
+    #last-update { min-width: 112px; text-align: right; white-space: nowrap; }
+    .kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; min-height: 0; }
+    .card, .chart, .foot {
+      min-width: 0; border: 1px solid var(--line-soft); border-radius: 14px;
+      background: linear-gradient(145deg, rgba(17, 22, 20, .96), rgba(9, 12, 11, .96));
+      box-shadow: 0 10px 28px rgba(0, 0, 0, .13);
+    }
+    .card { overflow: hidden; padding: 15px 17px; }
+    .label { color: #8d9a94; font-size: 10px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
+    .value { display: block; margin-top: 9px; font-size: clamp(19px, 1.7vw, 26px); font-weight: 720; line-height: 1.1; font-variant-numeric: tabular-nums; }
+    .value.mint { color: var(--mint); }
+    .value.blue { color: var(--blue); }
+    .value.violet { color: var(--violet); }
+    .value.lime { color: var(--lime); }
+    .charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 14px; min-height: 0; }
+    .chart { display: flex; flex-direction: column; min-height: 0; padding: 16px 18px 13px; overflow: hidden; }
+    .chart-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+    .chart-title { margin: 0; color: #c5d2cc; font-size: 10px; font-weight: 750; letter-spacing: .14em; text-transform: uppercase; }
+    .chart-current { margin-top: 5px; color: var(--mint); font-size: clamp(18px, 1.8vw, 23px); font-weight: 720; font-variant-numeric: tabular-nums; }
+    .chart-note { padding-top: 2px; color: var(--muted); font-size: 10px; text-align: right; }
+    canvas { display: block; width: 100%; flex: 1; min-height: 72px; }
+    .legend { display: flex; flex-wrap: wrap; gap: 14px; min-height: 16px; color: var(--muted); font-size: 10px; }
+    .legend span { display: flex; align-items: center; gap: 5px; }
+    .legend i { width: 7px; height: 7px; border-radius: 50%; background: var(--legend); }
+    .foot { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); align-items: center; padding: 10px 16px; }
+    .foot-item { min-width: 0; padding: 0 13px; border-right: 1px solid var(--line-soft); }
+    .foot-item:first-child { padding-left: 0; }
+    .foot-item:last-child { border: 0; }
+    .foot-value { display: block; overflow: hidden; margin-top: 3px; color: #dce8e3; font-size: 13px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+    @media (max-height: 720px) and (min-width: 901px) {
+      header { height: 54px; }
+      main { height: calc(100% - 54px); padding-top: 10px; padding-bottom: 10px; }
+      #dashboard { grid-template-rows: 30px 82px minmax(0, 1fr) 54px; gap: 10px; }
+      .card { padding: 10px 12px; }
+      .chart { padding: 11px 13px 8px; }
+      .chart-current { font-size: 17px; }
+    }
+    @media (max-width: 900px) {
+      html, body { height: auto; min-height: 100%; overflow: auto; }
+      header { height: 58px; }
+      main { height: auto; min-height: calc(100vh - 58px); padding: 14px; }
+      #dashboard { height: auto; grid-template-rows: auto auto auto auto; gap: 14px; }
+      .toolbar { align-items: center; gap: 12px; }
+      .toolbar-right { flex-wrap: wrap; justify-content: flex-end; }
+      .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .charts { grid-template-rows: repeat(2, minmax(210px, auto)); }
+      .chart { min-height: 210px; }
+      .foot { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 12px; }
+      .foot-item:nth-child(3) { border-right: 0; }
+    }
+    @media (max-width: 560px) {
+      .charts { grid-template-columns: 1fr; grid-template-rows: none; }
+      .chart { min-height: 205px; }
+      .foot { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .foot-item:nth-child(3) { border-right: 1px solid var(--line); }
+      .foot-item:nth-child(even) { border-right: 0; }
+      .toolbar { align-items: flex-start; flex-direction: column; }
+      .toolbar-right { justify-content: flex-start; gap: 7px; }
+      #last-update { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-mark">W</div>
+      <div><div class="brand-name">WHIMSLINK</div><div class="brand-sub">NODE OVERVIEW</div></div>
+    </div>
+    <div class="connection" id="connection"><i class="dot"></i><span>Disconnected</span></div>
+  </header>
+  <main>
+    <form id="login">
+      <h1>Node dashboard</h1>
+      <p>Connect with your WhimsLink node password.</p>
+      <label for="password">Node password</label>
+      <input id="password" type="password" autocomplete="current-password" required>
+      <button type="submit">Connect</button>
+      <div id="login-error" role="status"></div>
+    </form>
+
+    <section id="dashboard">
+      <div class="toolbar">
+        <div class="eyebrow">Live process metrics</div>
+        <div class="toolbar-right">
+          <span id="last-update">Waiting for stats</span>
+          <label class="control-label" for="refresh-rate">Update</label>
+          <div class="interval-control" aria-label="Adjust update interval in 50 millisecond steps">
+            <button class="interval-button" id="refresh-decrease" type="button" aria-label="Decrease update interval by 50 milliseconds" title="Decrease by 50 ms">−</button>
+            <output class="interval-value" id="refresh-rate" aria-label="Update interval" aria-live="polite">1,000 ms</output>
+            <button class="interval-button" id="refresh-increase" type="button" aria-label="Increase update interval by 50 milliseconds" title="Increase by 50 ms">+</button>
+          </div>
+          <button id="pause" type="button" aria-pressed="false">Pause</button>
+          <button id="refresh" type="button">Refresh</button>
+          <button id="logout" type="button">Disconnect</button>
+        </div>
+      </div>
+      <div class="kpis">
+        <div class="card"><div class="label">Uptime</div><strong class="value mint" id="uptime">—</strong></div>
+        <div class="card"><div class="label">Players</div><strong class="value blue" id="players">—</strong></div>
+        <div class="card"><div class="label">Playing</div><strong class="value violet" id="playing">—</strong></div>
+        <div class="card"><div class="label">Process CPU</div><strong class="value lime" id="cpu-now">—</strong></div>
+        <div class="card"><div class="label">Resident RAM</div><strong class="value" id="ram-now">—</strong></div>
+      </div>
+      <div class="charts">
+        <article class="chart">
+          <div class="chart-head"><div><h2 class="chart-title">CPU load</h2><div class="chart-current" id="cpu-current">0%</div></div><div class="chart-note">Raw · 250 ms samples</div></div>
+          <canvas id="cpu-chart"></canvas>
+          <div class="legend"><span><i style="--legend:var(--lime)"></i>CPU</span></div>
+        </article>
+        <article class="chart">
+          <div class="chart-head"><div><h2 class="chart-title">Memory</h2><div class="chart-current" id="memory-current">—</div></div><div class="chart-note">Resident RAM</div></div>
+          <canvas id="memory-chart"></canvas>
+          <div class="legend"><span><i style="--legend:var(--pink)"></i>RSS</span></div>
+        </article>
+        <article class="chart">
+          <div class="chart-head"><div><h2 class="chart-title">Players</h2><div class="chart-current" id="players-current">0</div></div><div class="chart-note">Active / playing</div></div>
+          <canvas id="player-chart"></canvas>
+          <div class="legend"><span><i style="--legend:var(--blue)"></i>Active</span><span><i style="--legend:var(--violet)"></i>Playing</span></div>
+        </article>
+        <article class="chart">
+          <div class="chart-head"><div><h2 class="chart-title">Network</h2><div class="chart-current" id="network-current">—</div></div><div class="chart-note" id="network-status">Sampling…</div></div>
+          <canvas id="network-chart"></canvas>
+          <div class="legend"><span><i style="--legend:#38b8c8"></i>Download Mbps</span><span><i style="--legend:var(--violet)"></i>Upload Mbps</span><span>Host traffic · 1 s samples</span></div>
+        </article>
+      </div>
+      <div class="foot">
+        <div class="foot-item"><div class="label">Resolve mode</div><strong class="foot-value" id="resolve-mode">—</strong></div>
+        <div class="foot-item"><div class="label">Resolved</div><strong class="foot-value" id="resolved">—</strong></div>
+        <div class="foot-item"><div class="label">Failed</div><strong class="foot-value" id="failed">—</strong></div>
+        <div class="foot-item"><div class="label">Free slots</div><strong class="foot-value" id="slots">—</strong></div>
+        <div class="foot-item"><div class="label">Cache entries</div><strong class="foot-value" id="cache-entries">—</strong></div>
+        <div class="foot-item"><div class="label">Cache hits</div><strong class="foot-value" id="cache-hits">—</strong></div>
+      </div>
+    </section>
+  </main>
+  <script>
+    const login = document.querySelector("#login");
+    const dashboard = document.querySelector("#dashboard");
+    const passwordInput = document.querySelector("#password");
+    const connection = document.querySelector("#connection");
+    const history = { cpu: [], ram: [], players: [], network: [] };
+    const maxPoints = 60;
+    const minRefreshIntervalMs = 50;
+    const maxRefreshIntervalMs = 2000;
+    const refreshIntervalStepMs = 50;
+    const savedRefreshIntervalMs = Number(sessionStorage.getItem("whimslink-refresh-interval"));
+    let refreshIntervalMs = Number.isFinite(savedRefreshIntervalMs)
+      && savedRefreshIntervalMs >= minRefreshIntervalMs
+      && savedRefreshIntervalMs <= maxRefreshIntervalMs
+      ? Math.round(savedRefreshIntervalMs / refreshIntervalStepMs) * refreshIntervalStepMs
+      : 1000;
+    let password = sessionStorage.getItem("whimslink-password") || "";
+    let timer;
+    let paused = false;
+    let refreshing = false;
+    let lastCpuSampleAt = null;
+
+    function scheduleRefresh() {
+      clearInterval(timer);
+      if (password && !paused) {
+        timer = setInterval(refresh, refreshIntervalMs);
+      }
+    }
+
+    function updateRefreshControl() {
+      document.querySelector("#refresh-rate").textContent = `${refreshIntervalMs.toLocaleString()} ms`;
+      document.querySelector("#refresh-decrease").disabled = refreshIntervalMs <= minRefreshIntervalMs;
+      document.querySelector("#refresh-increase").disabled = refreshIntervalMs >= maxRefreshIntervalMs;
+    }
+
+    function adjustRefreshInterval(change) {
+      refreshIntervalMs = Math.max(
+        minRefreshIntervalMs,
+        Math.min(maxRefreshIntervalMs, refreshIntervalMs + change)
+      );
+      sessionStorage.setItem("whimslink-refresh-interval", String(refreshIntervalMs));
+      updateRefreshControl();
+      scheduleRefresh();
+    }
+
+    function formatBytes(bytes) {
+      if (!Number.isFinite(bytes)) return "—";
+      const units = ["B", "KB", "MB", "GB", "TB"];
+      let value = bytes, unit = 0;
+      while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++; }
+      return `${value.toFixed(unit ? 1 : 0)} ${units[unit]}`;
+    }
+    function formatUptime(ms) {
+      let seconds = Math.floor(ms / 1000);
+      const days = Math.floor(seconds / 86400); seconds %= 86400;
+      const hours = Math.floor(seconds / 3600); seconds %= 3600;
+      const minutes = Math.floor(seconds / 60); seconds %= 60;
+      return `${days}d ${hours}h ${minutes}m ${seconds}s`;
+    }
+    function addPoint(series, point) {
+      series.push(point);
+      if (series.length > maxPoints) series.shift();
+    }
+    function draw(id, lines, colors, maxValue) {
+      const canvas = document.getElementById(id);
+      const box = canvas.getBoundingClientRect();
+      if (!box.width || !box.height) return;
+      const ratio = window.devicePixelRatio || 1;
+      canvas.width = Math.floor(box.width * ratio);
+      canvas.height = Math.floor(box.height * ratio);
+      const ctx = canvas.getContext("2d");
+      ctx.scale(ratio, ratio);
+      const width = box.width, height = box.height;
+      const pad = { left: 30, right: 7, top: 8, bottom: 8 };
+      const plotWidth = width - pad.left - pad.right, plotHeight = height - pad.top - pad.bottom;
+      ctx.font = "10px system-ui"; ctx.textBaseline = "middle";
+      ctx.strokeStyle = "rgba(174,211,199,.09)"; ctx.fillStyle = "#71827e"; ctx.lineWidth = 1;
+      for (let n = 0; n <= 4; n++) {
+        const y = pad.top + plotHeight * n / 4;
+        ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(width - pad.right, y); ctx.stroke();
+        const axisPrecision = maxValue < 1 ? 2 : maxValue < 10 ? 1 : 0;
+        ctx.fillText((maxValue * (1 - n / 4)).toFixed(axisPrecision), 1, y);
+      }
+      lines.forEach((values, line) => {
+        ctx.beginPath(); ctx.strokeStyle = colors[line]; ctx.lineWidth = 2;
+        values.forEach((value, index) => {
+          const x = pad.left + (values.length < 2 ? plotWidth : plotWidth * index / (values.length - 1));
+          const y = pad.top + plotHeight * (1 - Math.min(maxValue, Math.max(0, value)) / maxValue);
+          if (index === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+        if (values.length === 1) {
+          const value = values[0];
+          const x = pad.left + plotWidth;
+          const y = pad.top + plotHeight * (1 - Math.min(maxValue, Math.max(0, value)) / maxValue);
+          ctx.beginPath();
+          ctx.fillStyle = colors[line];
+          ctx.arc(x, y, 3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      });
+    }
+    function redraw() {
+      const cpuMax = Math.min(100, Math.max(1, ...history.cpu) * 1.15);
+      draw("cpu-chart", [history.cpu], ["#d3f879"], cpuMax);
+      const ramMax = Math.max(1, ...history.ram) * 1.15;
+      draw("memory-chart", [history.ram], ["#ff83b7"], ramMax);
+      const playerMax = Math.max(1, ...history.players.flatMap(point => point)) * 1.15;
+      draw("player-chart", [
+        history.players.map(point => point[0]),
+        history.players.map(point => point[1])
+      ], ["#82bfff", "#c09bff"], playerMax);
+      const networkMax = Math.max(1, ...history.network.flatMap(point => point)) * 1.15;
+      draw("network-chart", [
+        history.network.map(point => point[0]),
+        history.network.map(point => point[1])
+      ], ["#38b8c8", "#c09bff"], networkMax);
+    }
+    async function refresh() {
+      if (!password || refreshing) return;
+      refreshing = true;
+      try {
+        const response = await fetch("/v4/stats", {
+          headers: { Authorization: password },
+          cache: "no-store"
+        });
+        if (response.status === 401) throw new Error("Incorrect node password.");
+        if (!response.ok) throw new Error(`Stats request failed (${response.status}).`);
+        const stats = await response.json();
+        const cpu = Math.min(100, (stats.cpu?.lavalinkLoad || 0) * 100);
+        const ram = stats.memory?.processResident ?? stats.memory?.used ?? 0;
+        const players = stats.players || 0, playing = stats.playingPlayers || 0;
+        login.hidden = true;
+        dashboard.classList.add("active");
+        connection.classList.add("online");
+        connection.lastElementChild.textContent = "Live";
+        document.querySelector("#last-update").textContent = `Updated ${new Date().toLocaleTimeString()}`;
+        document.querySelector("#uptime").textContent = formatUptime(stats.uptime || 0);
+        document.querySelector("#players").textContent = players;
+        document.querySelector("#playing").textContent = playing;
+        document.querySelector("#cpu-now").textContent = `${cpu.toFixed(2)}%`;
+        if (Number.isFinite(stats.cpu?.sampledAt) && stats.cpu.sampledAt !== lastCpuSampleAt) {
+          lastCpuSampleAt = stats.cpu.sampledAt;
+          addPoint(history.cpu, cpu);
+        }
+        document.querySelector("#cpu-current").textContent = `${cpu.toFixed(2)}%`;
+        document.querySelector("#ram-now").textContent = formatBytes(ram);
+        document.querySelector("#memory-current").textContent = formatBytes(ram);
+        document.querySelector("#players-current").textContent = `${players} / ${playing}`;
+        document.querySelector("#resolve-mode").textContent = stats.resolve?.mode ?? "—";
+        document.querySelector("#resolved").textContent = stats.resolve?.resolved ?? 0;
+        document.querySelector("#failed").textContent = stats.resolve?.failed ?? 0;
+        document.querySelector("#slots").textContent = stats.resolve?.freeSlots ?? "—";
+        const network = stats.network || {};
+        const traffic = stats.traffic || {};
+        const download = Number.isFinite(traffic.downloadMbps) ? traffic.downloadMbps : null;
+        const upload = Number.isFinite(traffic.uploadMbps) ? traffic.uploadMbps : null;
+        const downloadText = download === null ? "—" : `${download.toFixed(1)} Mbps`;
+        const uploadText = upload === null ? "—" : `${upload.toFixed(1)} Mbps`;
+        document.querySelector("#network-current").textContent = `↓ ${downloadText} · ↑ ${uploadText}`;
+        const networkHistory = Array.isArray(traffic.history) ? traffic.history : [];
+        history.network = networkHistory
+          .filter(entry => Number.isFinite(entry.downloadMbps) && Number.isFinite(entry.uploadMbps))
+          .map(entry => [entry.downloadMbps, entry.uploadMbps]);
+        if (history.network.length > maxPoints) history.network = history.network.slice(-maxPoints);
+        const latency = Number.isFinite(network.latencyMs) ? network.latencyMs : null;
+        const networkStatus = document.querySelector("#network-status");
+        networkStatus.textContent = !history.network.length
+          ? "Sampling…"
+          : latency === null
+            ? (network.error ? "Live · Probe failed" : "Live traffic")
+            : `Live · ${latency.toFixed(0)} ms · ${network.rating || "unknown"}`;
+        networkStatus.title = network.error || "";
+        const cache = stats.cache || {};
+        const entries = ["metadata", "isrc", "tracks"].reduce((sum, key) => sum + (cache[key]?.entries || 0), 0);
+        const hits = ["metadata", "isrc", "tracks"].reduce((sum, key) => sum + (cache[key]?.hits || 0), 0);
+        document.querySelector("#cache-entries").textContent = entries;
+        document.querySelector("#cache-hits").textContent = hits;
+        addPoint(history.ram, ram / 1048576);
+        addPoint(history.players, [players, playing]);
+        redraw();
+      } catch (error) {
+        connection.classList.remove("online");
+        connection.lastElementChild.textContent = "Offline";
+        if (!dashboard.classList.contains("active")) {
+          document.querySelector("#login-error").textContent = error.message;
+        } else {
+          document.querySelector("#last-update").textContent = error.message;
+        }
+        if (error.message === "Incorrect node password.") {
+          sessionStorage.removeItem("whimslink-password");
+          password = "";
+          dashboard.classList.remove("active");
+          login.hidden = false;
+          scheduleRefresh();
+        }
+      } finally {
+        refreshing = false;
+      }
+    }
+    login.addEventListener("submit", async event => {
+      event.preventDefault();
+      password = passwordInput.value;
+      sessionStorage.setItem("whimslink-password", password);
+      document.querySelector("#login-error").textContent = "";
+      await refresh();
+      scheduleRefresh();
+    });
+    document.querySelector("#refresh-decrease").addEventListener("click", () => {
+      adjustRefreshInterval(-refreshIntervalStepMs);
+    });
+    document.querySelector("#refresh-increase").addEventListener("click", () => {
+      adjustRefreshInterval(refreshIntervalStepMs);
+    });
+    document.querySelector("#refresh").addEventListener("click", refresh);
+    document.querySelector("#pause").addEventListener("click", event => {
+      paused = !paused;
+      event.currentTarget.textContent = paused ? "Resume" : "Pause";
+      event.currentTarget.setAttribute("aria-pressed", String(paused));
+      if (paused) {
+        clearInterval(timer);
+        document.querySelector("#last-update").textContent = "Updates paused";
+      } else {
+        refresh();
+        scheduleRefresh();
+      }
+    });
+    document.querySelector("#logout").addEventListener("click", () => {
+      sessionStorage.removeItem("whimslink-password");
+      password = ""; paused = false; clearInterval(timer);
+      dashboard.classList.remove("active"); login.hidden = false;
+      passwordInput.value = "";
+      document.querySelector("#pause").textContent = "Pause";
+      document.querySelector("#pause").setAttribute("aria-pressed", "false");
+      connection.classList.remove("online");
+      connection.lastElementChild.textContent = "Disconnected";
+    });
+    window.addEventListener("resize", redraw);
+    updateRefreshControl();
+    if (password) {
+      passwordInput.value = password;
+      refresh().then(scheduleRefresh);
+    }
+  </script>
+</body>
+</html>
