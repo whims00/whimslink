@@ -317,6 +317,7 @@ async fn main() {
     metrics_sampler.abort();
     state.youtube.flush_cache();
     info!(tag = "boot", ok = true, "Stopped.");
+    logger::flush();
 }
 
 /// Resolves on Ctrl+C or SIGTERM (the launcher sends SIGTERM when it updates us).

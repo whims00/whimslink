@@ -79,6 +79,10 @@ on graceful shutdown.
 
 ## Observability
 
+Interactive terminals update consecutive identical log entries in place and show
+Spotify cache-prefetch progress. Redirected and non-interactive output keeps the
+normal one-line log format.
+
 `GET /v4/stats` includes:
 
 ```json

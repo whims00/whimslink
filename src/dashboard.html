@@ -3,266 +3,647 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#000000">
+  <meta name="theme-color" content="#0a0a0a">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='%23a78bfa'/><stop offset='.55' stop-color='%237c3aed'/><stop offset='1' stop-color='%236d28d9'/></linearGradient></defs><rect width='32' height='32' rx='8' fill='url(%23g)'/><g fill='none' stroke='%23fff' stroke-width='2.6'><rect x='5' y='13' width='11.5' height='8.8' rx='4.4' transform='rotate(-55 10.75 17.4)'/><rect x='15.5' y='9.8' width='10.5' height='8' rx='4' transform='rotate(-14 20.75 13.8)'/></g></svg>">
   <title>WhimsLink · Node</title>
+  <script>
+    // Pick light or dark before first paint, the way console.altare.gg does (stored choice, else system).
+    (() => {
+      let choice = "system";
+      try { choice = localStorage.getItem("whimslink-theme") || "system"; } catch {}
+      const dark = choice === "dark"
+        || (choice === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      document.documentElement.classList.toggle("dark", dark);
+      document.documentElement.dataset.theme = dark ? "dark" : "light";
+    })();
+    // Scale rem-based sizes down a little on narrower desktop windows so more fits.
+    // Height is deliberately NOT a factor: a short window scrolls instead of
+    // crushing the charts. Below 900px the layout stacks at full size.
+    (() => {
+      const root = document.documentElement;
+      const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+      const fit = () => {
+        const width = root.clientWidth || window.innerWidth;
+        const scale = width <= 900 ? 1 : clamp(width / 1440, .8, 1);
+        root.style.fontSize = `${(16 * scale).toFixed(2)}px`;
+      };
+      fit();
+      window.addEventListener("resize", fit);
+      window.addEventListener("orientationchange", fit);
+      if (document.fonts?.ready) document.fonts.ready.then(fit);
+    })();
+  </script>
   <style>
+    /* Dark theme of the altare console (console.altare.gg): neutral-950 shell, neutral-900 cards,
+       neutral-800 hairlines, muted neutral-400 labels, one violet accent, Mona Sans + Mona Sans Mono. */
     :root {
+      color-scheme: light;
+      --shell: #ffffff;
+      --surface: #ffffff;
+      --raised: #fafafa;
+      --inset: #f5f5f5;
+      --line: #e5e5e5;
+      --line-strong: #d4d4d4;
+      --text: #0a0a0a;
+      --text-2: #404040;
+      --muted: #525252;
+      --faint: #737373;
+      --ghost: #a3a3a3;
+      --label: #fafafa;
+      --btn-bg: #ffffff;
+      --btn-hover: #f5f5f5;
+      --btn-press: #fafafa;
+      --btn-ring: #27272a24;
+      --btn-shadow: 0 9px 18px -6px #27272a0f, 0 3px 4.5px -3px #27272a1f;
+      --btn-raised: 0 9px 18px -6px #27272a14, 0 3px 4.5px -3px #27272a38, 0 0 0 .75px #27272a29;
+      --focus-rgb: 10 10 10;
+      --brand: #7c3aed;
+      --brand-ink: #6d28d9;
+      --brand-wash: #f4f0ff;
+      --brand-wash-hover: #ede9fe;
+      --danger-text: #dc2626;
+      --series-1: #7c3aed;
+      --series-2: #0284c7;
+      --series-3: #db2777;
+      --series-4: #a3a3a3;
+      --series-5: #059669;
+      --chart-text: #737373;
+      --chart-grid: #ececec;
+      --chart-axis: #d4d4d4;
+      --chart-fill: 124 58 237;
+      --chart-dot: #ffffff;
+      --surface-grid: rgb(0 0 0 / .045);
+      --surface-veil: rgb(255 255 255 / .96);
+      --footer-surface: 255 255 255;
+      --font: "Mona Sans Variable", "Mona Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+      --mono: "Mona Sans Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font: .875rem/1.5 var(--font);
+      letter-spacing: -.025em;
+      background: var(--shell);
+      color: var(--text);
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      transition: background-color .2s, color .2s;
+    }
+    html.dark {
       color-scheme: dark;
-      font: 14px/1.45 Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      background: #000;
-      color: #eef4f3;
-      --panel: #090909;
-      --line: #242424;
-      --muted: #898989;
-      --mint: #72e0b0;
-      --lime: #d1e879;
-      --blue: #82bfff;
-      --violet: #c09bff;
-      --pink: #ff83b7;
-      --amber: #ffc878;
-      --surface-raised: #101413;
-      --line-soft: rgba(180, 218, 202, .11);
+      --shell: #0a0a0a;
+      --surface: #171717;
+      --raised: #1f1f1f;
+      --inset: #262626;
+      --line: #262626;
+      --line-strong: #404040;
+      --text: #f5f5f5;
+      --text-2: #d4d4d4;
+      --muted: #a3a3a3;
+      --faint: #929292;
+      --ghost: #737373;
+      --label: #171717;
+      --btn-bg: #262626;
+      --btn-hover: #2e2e2e;
+      --btn-press: #1f1f1f;
+      --btn-ring: #ffffff1f;
+      --btn-shadow: 0 9px 18px -6px #0003, 0 3px 4.5px -3px #00000080;
+      --btn-raised: 0 9px 18px -6px #0003, 0 3px 4.5px -3px #000000b3, 0 0 0 .75px #fff3;
+      --focus-rgb: 245 245 245;
+      --brand-ink: #c4b5fd;
+      --brand-wash: rgb(139 92 246 / .16);
+      --brand-wash-hover: rgb(139 92 246 / .24);
+      --danger-text: #f87171;
+      --series-1: #a78bfa;
+      --series-2: #38bdf8;
+      --series-3: #f472b6;
+      --series-4: #737373;
+      --series-5: #34d399;
+      --chart-text: #737373;
+      --chart-grid: #262626;
+      --chart-axis: #3f3f46;
+      --chart-fill: 167 139 250;
+      --chart-dot: #171717;
+      --surface-grid: rgb(255 255 255 / .04);
+      --surface-veil: rgb(23 23 23 / .94);
+      --footer-surface: 10 10 10;
     }
-    * { box-sizing: border-box; }
-    html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
-    body {
-      background: radial-gradient(ellipse at 50% -35%, rgba(52, 118, 91, .16), transparent 58%), #050706;
-    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body { width: 100%; margin: 0; }
+    /* Everything sizes in rem so the root font-size above scales the UI.
+       The page scrolls when the window is too small — nothing is clipped. */
+    body { display: flex; flex-direction: column; min-height: 100dvh; background: var(--shell); }
+    ::selection { background: rgb(124 58 237 / .35); color: var(--text); }
+    svg.icon { width: 1rem; height: 1rem; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+
+    /* ---------- header (console navbar: hairline under, logo left, quiet controls right) ---------- */
     header {
-      height: 62px; display: flex; align-items: center; justify-content: space-between;
-      padding: 0 clamp(18px, 3.2vw, 48px); border-bottom: 1px solid var(--line-soft);
-      background: rgba(5, 7, 6, .82);
+      position: sticky; top: 0; z-index: 40; flex: none;
+      display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+      height: 3.5rem; padding: 0 clamp(1rem, 3vw, 2.5rem);
+      border-bottom: 1px solid var(--line);
+      background: var(--shell);
     }
-    .brand { display: flex; align-items: center; gap: 12px; }
+    .brand { display: flex; align-items: center; gap: .625rem; min-width: 0; }
     .brand-mark {
-      width: 30px; height: 30px; display: grid; place-items: center;
-      border-radius: 10px; color: #08130e; font-weight: 900;
-      background: var(--mint);
-      box-shadow: 0 0 24px rgba(114, 224, 176, .18);
+      width: 1.75rem; height: 1.75rem; flex: none; border-radius: 25%;
+      filter: drop-shadow(0 1px 2px rgb(0 0 0 / .18));
     }
-    .brand-name { font-size: 13px; font-weight: 750; letter-spacing: .12em; }
-    .brand-sub { margin-top: 1px; color: var(--muted); font-size: 10px; letter-spacing: .13em; }
-    .connection { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
-    .dot { width: 7px; height: 7px; border-radius: 50%; background: #66716f; }
-    .connection.online .dot { background: var(--mint); }
+    .brand-name { display: flex; align-items: baseline; gap: .375rem; font-size: .9375rem; font-weight: 600; letter-spacing: -.02em; line-height: 1.2; white-space: nowrap; }
+    .brand-sep { color: var(--ghost); font-weight: 400; }
+    .brand-sub { color: var(--faint); font-weight: 450; }
+    .header-right { display: flex; align-items: center; gap: .375rem; min-width: 0; }
+    a.ghost { display: inline-flex; align-items: center; gap: .375rem; height: 2rem; padding: 0 .625rem; border-radius: .375rem; color: var(--faint); font-size: .8125rem; font-weight: 500; letter-spacing: -.01em; text-decoration: none; transition: background-color .15s, color .15s; }
+    a.ghost:hover { color: var(--text); background: var(--raised); }
+    a.ghost .icon { width: .9375rem; height: .9375rem; color: var(--muted); transition: color .15s, transform .2s cubic-bezier(.23,1,.32,1); }
+    a.ghost:hover .icon { color: var(--text); transform: translateX(1px); }
+    /* Brand marks (Discord/GitHub) are filled glyphs, not line icons. */
+    a.ghost .icon.brand-icon { fill: currentColor; stroke: none; }
+    .header-links { display: flex; align-items: center; gap: .375rem; }
+    @media (max-width: 820px) { .header-links a.ghost span { display: none; } }
+
+    /* ---------- status: console .ui-status-square inside a .ui-type-badge pill ---------- */
+    .badge {
+      display: inline-flex; align-items: center; gap: .375rem; height: 1.375rem; padding: 0 .5rem 0 .4375rem;
+      border-radius: .375rem; font-size: .75rem; font-weight: 500; letter-spacing: -.01em; line-height: 1; white-space: nowrap;
+      color: rgb(var(--tag-ink, 229 229 229));
+      background: linear-gradient(180deg, rgb(var(--tag-hue, 115 115 115) / .2) 0%, rgb(var(--tag-hue, 115 115 115) / .12) 100%), var(--inset);
+      box-shadow: 0 3px 4.5px -3px #0009, 0 0 0 .75px rgb(var(--tag-hue, 115 115 115) / .35), 0 1px .5px 0 #ffffff14 inset;
+    }
+    html:not(.dark) .badge {
+      color: rgb(var(--tag-ink, 38 38 38));
+      background: linear-gradient(180deg, rgb(var(--tag-hue, 115 115 115) / .05) 0%, rgb(var(--tag-hue, 115 115 115) / .11) 100%), #fff;
+      box-shadow: 0 3px 4.5px -3px rgb(var(--tag-hue, 115 115 115) / .3), 0 0 0 .75px rgb(var(--tag-hue, 115 115 115) / .28), 0 1px .5px 0 #ffffffe6 inset;
+    }
+    .status-square {
+      position: relative; display: inline-flex; align-items: center; justify-content: center; flex: none;
+      width: .6875rem; height: .6875rem; border-radius: .1875rem;
+      background: linear-gradient(180deg, rgb(var(--tag-hue) / .24) 0%, rgb(var(--tag-hue) / .14) 100%), #262626;
+      box-shadow: 0 2px 3px -1.5px #0009, 0 0 0 .75px rgb(var(--tag-hue) / .4), 0 1px .5px 0 #ffffff14 inset;
+    }
+    html:not(.dark) .status-square {
+      background: linear-gradient(180deg, rgb(var(--tag-hue) / .08) 0%, rgb(var(--tag-hue) / .18) 100%), #fff;
+      box-shadow: 0 2px 3px -1.5px rgb(var(--tag-hue) / .45), 0 0 0 .75px rgb(var(--tag-hue) / .32), 0 1px .5px 0 #ffffffe6 inset;
+    }
+    .status-square > span { width: .3125rem; height: .3125rem; border-radius: .09375rem; background: linear-gradient(180deg, rgb(var(--tag-hue) / .75) 0%, rgb(var(--tag-hue)) 100%); box-shadow: 0 0 4px rgb(var(--tag-hue) / .55), 0 .75px 0 0 #ffffff4d inset; }
+    html:not(.dark) .status-square > span { box-shadow: 0 .5px 1px rgb(var(--tag-hue) / .6), 0 .75px 0 0 #ffffff73 inset; }
+    .status-square.busy > span { animation: status-pulse 1.4s ease-in-out infinite; }
+    @keyframes status-pulse { 50% { opacity: .45; } }
+    .connection { --tag-hue: 115 115 115; --tag-ink: 38 38 38; }
+    .connection.online { --tag-hue: 16 185 129; --tag-ink: 4 90 64; }
+    .connection.offline { --tag-hue: 239 68 68; --tag-ink: 127 29 29; }
+    html.dark .connection { --tag-ink: 229 229 229; }
+    html.dark .connection.online { --tag-ink: 167 243 208; }
+    html.dark .connection.offline { --tag-ink: 254 202 202; }
+    .connection .label { display: inline; margin: 0; color: inherit; font: inherit; letter-spacing: inherit; }
+
+    /* ---------- layout ---------- */
     main {
-      width: min(1520px, 100%); height: calc(100% - 62px); margin: 0 auto;
-      padding: 20px clamp(18px, 3.2vw, 48px) 22px;
+      flex: 1 0 auto;
+      width: 100%; max-width: 76rem; margin: 0 auto; padding: 1.75rem clamp(1rem, 3vw, 2.5rem) 1.5rem;
     }
+
+    /* ---------- login (console auth card: framed grey shell around a flush card) ---------- */
     #login {
-      width: min(390px, 100%); margin: min(11vh, 100px) auto 0; padding: 24px;
-      border: 1px solid var(--line); border-radius: 12px; background: var(--panel);
+      width: min(25rem, 100%); margin: clamp(1.25rem, 8vh, 4.5rem) auto 0; padding: .25rem; border-radius: .75rem;
+      background: var(--inset); box-shadow: 0 0 0 1px var(--line), 0 20px 25px -5px rgb(0 0 0 / .25), 0 8px 10px -6px rgb(0 0 0 / .25);
     }
-    #login h1 { margin: 0 0 6px; font-size: 20px; }
-    #login p { margin: 0 0 18px; color: var(--muted); }
-    label { display: block; margin-bottom: 7px; color: #b7c5c1; font-size: 12px; }
-    input, button {
-      width: 100%; border: 1px solid var(--line); border-radius: 8px;
-      padding: 11px 12px; color: #eef4f3; background: #080808; font: inherit;
+    #login[hidden] { display: none; }
+    .login-sheet {
+      position: relative; overflow: hidden; border-radius: .5rem; background: var(--surface); box-shadow: 0 0 0 1px var(--line);
+      background-image:
+        linear-gradient(90deg, var(--surface-grid) 1px, transparent 1px),
+        linear-gradient(var(--surface-grid) 1px, transparent 1px);
+      background-size: 1.5rem 1.5rem; background-position: -1px -1px;
     }
-    input:focus { outline: 1px solid var(--mint); border-color: var(--mint); }
+    .login-sheet::after {
+      content: ""; position: absolute; inset: 0; pointer-events: none;
+      background: linear-gradient(180deg, rgb(0 0 0 / 0) 0%, var(--surface-veil) 32%);
+    }
+    .login-head { position: relative; z-index: 1; padding: 1.625rem 1.25rem 1.125rem; text-align: center; }
+    .login-mark {
+      display: block; margin: 0 auto .875rem; width: 2.5rem; height: 2.5rem; border-radius: 25%;
+      filter: drop-shadow(0 2px 6px rgb(0 0 0 / .22));
+    }
+    .eyebrow { display: inline-flex; align-items: center; gap: .5rem; margin: 0; color: var(--faint); font-size: .75rem; font-weight: 500; letter-spacing: -.01em; }
+    .eyebrow::before { content: ""; width: .75rem; height: 1px; background: currentColor; opacity: .7; }
+    h1 { margin: 0; font-size: 1.375rem; line-height: 1.25; font-weight: 500; letter-spacing: -.025em; color: var(--text); }
+    .login-head h1 { margin-top: .625rem; }
+    .lede { margin: .5rem 0 0; color: var(--muted); font-size: .84375rem; line-height: 1.5; letter-spacing: -.01em; }
+    .login-body { position: relative; z-index: 1; padding: 0 1.25rem 1.25rem; }
+    label.field { display: block; margin-bottom: .375rem; color: var(--text-2); font-size: .8125rem; font-weight: 500; letter-spacing: -.01em; }
+    input {
+      width: 100%; height: 2.5rem; padding: 0 .75rem; color: var(--text); background: var(--inset);
+      border: 0; border-radius: .375rem; font: inherit; font-size: 16px; letter-spacing: 0;
+      box-shadow: 0 0 0 1px var(--line);
+      transition: box-shadow .16s cubic-bezier(.23,1,.32,1);
+    }
+    input::placeholder { color: var(--ghost); letter-spacing: .1em; }
+    input:hover { box-shadow: 0 0 0 1px var(--line-strong); }
+    input:focus { outline: none; box-shadow: 0 0 0 1.5px rgb(var(--focus-rgb) / .9), 0 0 0 4.5px rgb(var(--focus-rgb) / .14); }
+
+    /* ---------- buttons: console .ui-button-secondary / -ghost / -accent ---------- */
     button {
-      margin-top: 12px; color: #080808; font-weight: 750; cursor: pointer;
-      border-color: transparent; background: var(--mint);
+      display: inline-flex; align-items: center; justify-content: center; gap: .375rem;
+      height: 2rem; padding: 0 .75rem; border: 0; border-radius: .375rem; cursor: pointer;
+      font: inherit; font-size: .8125rem; font-weight: 500; letter-spacing: -.01em; white-space: nowrap;
+      color: var(--text); background: var(--btn-bg);
+      box-shadow: 0 0 0 .75px var(--btn-ring), var(--btn-shadow);
+      transition: background-color .18s cubic-bezier(.23,1,.32,1), box-shadow .18s cubic-bezier(.23,1,.32,1), color .18s cubic-bezier(.23,1,.32,1), opacity .15s ease-out;
     }
-    button:hover { filter: brightness(1.06); }
-    #login-error { min-height: 20px; margin-top: 10px; color: #ff9a9a; font-size: 12px; }
-    #dashboard { display: none; height: 100%; grid-template-rows: 38px 96px minmax(0, 1fr) 68px; gap: 16px; }
-    #dashboard.active { display: grid; }
-    .toolbar { display: flex; align-items: center; justify-content: space-between; min-width: 0; }
-    .eyebrow { display: flex; align-items: center; gap: 9px; color: #d7e4df; font-size: 11px; font-weight: 750; letter-spacing: .13em; text-transform: uppercase; }
-    .eyebrow::before { width: 7px; height: 7px; border-radius: 50%; background: var(--mint); box-shadow: 0 0 12px rgba(114, 224, 176, .7); content: ""; }
-    .toolbar-right { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 11px; }
-    .toolbar button {
-      width: auto; min-height: 34px; margin: 0; padding: 6px 12px;
-      color: #dce7e2; background: var(--surface-raised); border: 1px solid var(--line-soft);
-      border-radius: 9px; font-size: 11px; transition: background .15s, border-color .15s, transform .15s;
+    button:not(:disabled):not(.ghost)[aria-pressed="false"]:hover, button:not(:disabled):not(.ghost):not([aria-pressed]):hover { background: var(--btn-hover); box-shadow: var(--btn-raised); }
+    button:not(:disabled):not(.ghost):not([aria-pressed]):active { background: var(--btn-press); color: var(--text-2); box-shadow: 0 0 0 1px var(--btn-ring); }
+    button:focus-visible { outline: 2px solid rgb(var(--focus-rgb)); outline-offset: 1px; }
+    button .icon { width: .9375rem; height: .9375rem; color: var(--faint); transition: color .15s; }
+    button:hover .icon { color: var(--text); }
+    button.ghost { color: var(--faint); background: transparent; box-shadow: none; }
+    button.ghost:hover { color: var(--text); background: var(--raised); }
+    button.ghost:active { background: var(--line); color: var(--text); }
+    button.ghost[aria-pressed="true"] { color: var(--brand-ink); background: var(--brand-wash); box-shadow: 0 0 0 1px rgb(124 58 237 / .32); }
+    button.ghost[aria-pressed="true"]:hover { background: var(--brand-wash-hover); box-shadow: 0 0 0 1px rgb(124 58 237 / .45); }
+    button.ghost[aria-pressed="true"] .icon { color: var(--brand-ink); }
+    button.accent {
+      --overlay: transparent;
+      color: #fff; height: 2.375rem; padding: 0 .875rem; border-radius: .3125rem;
+      background: linear-gradient(var(--overlay), var(--overlay)), linear-gradient(180deg, #8b5cf6 0%, #7c3aed 100%);
+      box-shadow: 0 1px 1px 0 rgb(76 29 149 / .2), 0 2px 4px -2px rgb(76 29 149 / .4), 0 1px 5px -2px rgb(76 29 149 / .4), 0 0 0 1px #6d28d9, 0 1px .5px 0 #ffffff21 inset;
     }
-    .toolbar button:hover { border-color: rgba(114, 224, 176, .42); background: #141a17; filter: none; }
-    .toolbar button:active { transform: translateY(1px); }
-    .toolbar button:focus-visible { outline: 1px solid var(--mint); outline-offset: 2px; }
-    .toolbar .control-label { margin: 0 0 0 3px; color: var(--muted); font-size: 10px; white-space: nowrap; }
-    .interval-control { display: flex; align-items: center; gap: 5px; padding: 3px; border: 1px solid var(--line-soft); border-radius: 10px; background: #080b0a; }
-    .toolbar .interval-button { width: 28px; min-width: 28px; min-height: 28px; padding: 0; border: 0; border-radius: 7px; color: var(--mint); font-size: 18px; line-height: 1; }
-    .toolbar .interval-button:disabled { color: #525c57; cursor: default; }
-    .toolbar .interval-button:disabled:hover { border-color: transparent; background: transparent; }
-    .interval-value { min-width: 64px; color: #e5eeea; font-size: 11px; font-variant-numeric: tabular-nums; text-align: center; white-space: nowrap; }
-    #last-update { min-width: 112px; text-align: right; white-space: nowrap; }
-    .kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; min-height: 0; }
-    .card, .chart, .foot {
-      min-width: 0; border: 1px solid var(--line-soft); border-radius: 14px;
-      background: linear-gradient(145deg, rgba(17, 22, 20, .96), rgba(9, 12, 11, .96));
-      box-shadow: 0 10px 28px rgba(0, 0, 0, .13);
+    button.accent:hover { --overlay: #8b5cf6; }
+    button.accent:active { --overlay: #6d28d9; box-shadow: 0 1px 5px -2px rgb(76 29 149 / .4), 0 0 0 1px #5b21b6; }
+    button.accent:focus-visible { outline: 2px solid #7c3aed; outline-offset: 3px; }
+    button:disabled, button:disabled:hover, button:disabled:active { opacity: .5; cursor: default; }
+    button.wide { width: 100%; margin-top: 1rem; }
+    .segmented { display: inline-flex; align-items: center; padding: .125rem; gap: 1px; border-radius: .4375rem; background: var(--inset); box-shadow: 0 0 0 .75px var(--line); }
+    .segmented button {
+      height: 1.625rem; min-width: 1.625rem; padding: 0 .375rem; border-radius: .3125rem; font-size: .9375rem; line-height: 1;
+      color: var(--muted); background: transparent; box-shadow: none;
     }
-    .card { overflow: hidden; padding: 15px 17px; }
-    .label { color: #8d9a94; font-size: 10px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; }
-    .value { display: block; margin-top: 9px; font-size: clamp(19px, 1.7vw, 26px); font-weight: 720; line-height: 1.1; font-variant-numeric: tabular-nums; }
-    .value.mint { color: var(--mint); }
-    .value.blue { color: var(--blue); }
-    .value.violet { color: var(--violet); }
-    .value.lime { color: var(--lime); }
-    .charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 14px; min-height: 0; }
-    .chart { display: flex; flex-direction: column; min-height: 0; padding: 16px 18px 13px; overflow: hidden; }
-    .chart-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
-    .chart-title { margin: 0; color: #c5d2cc; font-size: 10px; font-weight: 750; letter-spacing: .14em; text-transform: uppercase; }
-    .chart-current { margin-top: 5px; color: var(--mint); font-size: clamp(18px, 1.8vw, 23px); font-weight: 720; font-variant-numeric: tabular-nums; }
-    .chart-note { padding-top: 2px; color: var(--muted); font-size: 10px; text-align: right; }
-    canvas { display: block; width: 100%; flex: 1; min-height: 72px; }
-    .legend { display: flex; flex-wrap: wrap; gap: 14px; min-height: 16px; color: var(--muted); font-size: 10px; }
-    .legend span { display: flex; align-items: center; gap: 5px; }
-    .legend i { width: 7px; height: 7px; border-radius: 50%; background: var(--legend); }
-    .foot { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); align-items: center; padding: 10px 16px; }
-    .foot-item { min-width: 0; padding: 0 13px; border-right: 1px solid var(--line-soft); }
-    .foot-item:first-child { padding-left: 0; }
-    .foot-item:last-child { border: 0; }
-    .foot-value { display: block; overflow: hidden; margin-top: 3px; color: #dce8e3; font-size: 13px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
-    @media (max-height: 720px) and (min-width: 901px) {
-      header { height: 54px; }
-      main { height: calc(100% - 54px); padding-top: 10px; padding-bottom: 10px; }
-      #dashboard { grid-template-rows: 30px 82px minmax(0, 1fr) 54px; gap: 10px; }
-      .card { padding: 10px 12px; }
-      .chart { padding: 11px 13px 8px; }
-      .chart-current { font-size: 17px; }
+    .segmented button:hover { color: var(--text); background: var(--raised); box-shadow: none; }
+    .segmented button[aria-pressed="true"] { color: var(--text); background: var(--btn-bg); box-shadow: var(--btn-shadow); }
+    .segmented button:disabled, .segmented button:disabled:hover { color: var(--line-strong); background: transparent; opacity: 1; }
+
+    /* ---------- login helpers ---------- */
+    .field-hint { display: flex; align-items: center; justify-content: space-between; gap: .5rem; margin-top: .5rem; }
+    #login-error { min-height: 1.125rem; color: var(--danger-text); font-size: .8125rem; font-weight: 500; letter-spacing: -.01em; }
+    kbd {
+      display: inline-flex; align-items: center; height: 1.25rem; padding: 0 .3125rem; border-radius: .25rem;
+      color: var(--faint); background: var(--inset); font: 500 .6875rem/1 var(--mono); letter-spacing: 0;
+      box-shadow: 0 0 0 .75px var(--line);
+    }
+
+    /* ---------- dashboard ---------- */
+    #dashboard { display: none; flex-direction: column; gap: 1rem; }
+    #dashboard.active { display: flex; }
+    .toolbar { display: flex; align-items: flex-end; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+    .page-title { margin: 0; font-size: 1.625rem; line-height: 1.1; font-weight: 500; letter-spacing: -.025em; color: var(--text); }
+    .page-title span { display: block; margin-top: .5rem; }
+    .page-sub { margin: .375rem 0 0; color: var(--faint); font-size: .8125rem; letter-spacing: -.01em; }
+    .page-sub #last-update { color: var(--text-2); font-family: var(--mono); font-size: .75rem; font-variant-numeric: tabular-nums; }
+    .toolbar-right { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+    .control-label { color: var(--faint); font-size: .75rem; font-weight: 500; letter-spacing: -.01em; }
+    .control { display: inline-flex; align-items: center; gap: .5rem; }
+
+    /* console Card: neutral-900 surface, 1px border, rounded-lg, hover to neutral-800 */
+    .card-surface { background: var(--surface); border: 1px solid var(--line); border-radius: .5rem; transition: border-color .15s; }
+    .card-surface:hover { border-color: var(--line-strong); }
+    .sheet { background: var(--surface); border: 1px solid var(--line); border-radius: .5rem; }
+
+
+    .charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
+    /* Charts keep a usable height at any window size; the page scrolls instead. */
+    .chart { display: flex; flex-direction: column; height: clamp(230px, 27vh, 262px); padding: 1rem 1rem .75rem; overflow: hidden; }
+    .chart-head { display: flex; align-items: flex-start; justify-content: space-between; gap: .75rem; }
+    .chart-title { display: flex; align-items: center; gap: .5rem; margin: 0; color: var(--text); font-size: .875rem; font-weight: 600; letter-spacing: -.025em; }
+    .chart-title::before { content: ""; width: .4375rem; height: .4375rem; border-radius: .125rem; background: var(--series, var(--brand)); box-shadow: 0 0 10px color-mix(in srgb, var(--series, var(--brand)) 70%, transparent); }
+    .chart-current { margin-top: .5rem; color: var(--text); font-size: 1.375rem; font-weight: 600; letter-spacing: -.025em; line-height: 1.15; font-variant-numeric: tabular-nums; }
+    .chart-current .muted { color: var(--ghost); font-weight: 400; margin: 0 2px; }
+    .chart-current .secondary { color: var(--faint); font-weight: 400; font-size: .8125rem; }
+    .chart-meta { display: flex; flex-direction: column; align-items: flex-end; gap: .375rem; }
+    .chart-meta .chart-note:first-child { margin-top: .125rem; }
+    .chart-note { color: var(--faint); font-size: .75rem; letter-spacing: -.01em; text-align: right; font-variant-numeric: tabular-nums; }
+    .chart-note.bad { color: var(--danger-text); }
+    canvas { display: block; flex: 1 1 0%; width: 100%; min-height: 0; margin-top: .5rem; }
+    .legend { display: flex; flex-wrap: wrap; align-items: center; gap: .375rem .875rem; margin-top: .375rem; min-height: 1rem; color: var(--faint); font-size: .75rem; letter-spacing: -.01em; }
+    .legend span { display: inline-flex; align-items: center; gap: .375rem; }
+    .legend i { width: 8px; height: 2px; border-radius: 1px; background: var(--legend); }
+    .legend .spacer { margin-left: auto; color: var(--ghost); }
+
+    /* console PlanUsage strip: cells divided by hairlines on the card surface */
+    .foot { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); overflow: hidden; }
+    .foot-item { min-width: 0; padding: .75rem 1rem; border-left: 1px solid var(--line); transition: background-color .15s; }
+    .foot-item:first-child { border-left: 0; }
+    .foot-item:hover { background: var(--raised); }
+    .foot-value { display: block; overflow: hidden; margin-top: .25rem; color: var(--text); font-size: .875rem; font-weight: 500; letter-spacing: -.01em; text-overflow: ellipsis; white-space: nowrap; }
+    .foot-value.mono { font-family: var(--mono); font-size: .78125rem; font-variant-numeric: tabular-nums; }
+
+    @media (max-width: 1100px) {
+      .foot { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .foot-item:nth-child(3n+1) { border-left: 0; }
+      .foot-item:nth-child(-n+3) { border-bottom: 1px solid var(--line); }
     }
     @media (max-width: 900px) {
-      html, body { height: auto; min-height: 100%; overflow: auto; }
-      header { height: 58px; }
-      main { height: auto; min-height: calc(100vh - 58px); padding: 14px; }
-      #dashboard { height: auto; grid-template-rows: auto auto auto auto; gap: 14px; }
-      .toolbar { align-items: center; gap: 12px; }
-      .toolbar-right { flex-wrap: wrap; justify-content: flex-end; }
-      .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-      .charts { grid-template-rows: repeat(2, minmax(210px, auto)); }
-      .chart { min-height: 210px; }
-      .foot { grid-template-columns: repeat(3, minmax(0, 1fr)); row-gap: 12px; }
-      .foot-item:nth-child(3) { border-right: 0; }
+      main { padding: 1.25rem 1rem; }
+      .charts { grid-template-columns: 1fr; }
+      .chart { height: 260px; }
     }
     @media (max-width: 560px) {
-      .charts { grid-template-columns: 1fr; grid-template-rows: none; }
-      .chart { min-height: 205px; }
+      header { height: 56px; }
+      .brand-sub, .brand-sep { display: none; }
+      a.ghost span { display: none; }
+      .toolbar-right { width: 100%; }
+      .toolbar-right .control { order: -1; margin-right: auto; }
+      #logout { width: 2rem; padding: 0; }
+      #logout span { display: none; }
+      /* Header is crowded with the community links: icon-only theme toggle
+         and a square-only status badge keep it fitting on phones. */
+      #theme-toggle { width: 2rem; padding: 0; }
+      #theme-toggle span, .connection .label { display: none; }
+      .chart-current { font-size: 1.1875rem; }
+      #network-current { font-size: 1.0625rem; }
+      #pause span, #refresh span { display: none; }
+      #pause, #refresh { width: 2rem; padding: 0; }
+      .chart { height: 240px; }
       .foot { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .foot-item:nth-child(3) { border-right: 1px solid var(--line); }
-      .foot-item:nth-child(even) { border-right: 0; }
-      .toolbar { align-items: flex-start; flex-direction: column; }
-      .toolbar-right { justify-content: flex-start; gap: 7px; }
-      #last-update { display: none; }
+      .foot-item:nth-child(n) { border-left: 0; }
+      .foot-item:nth-child(even) { border-left: 1px solid var(--line); }
+      .foot-item:nth-child(-n+4) { border-bottom: 1px solid var(--line); }
+    }
+    /* console .footer-haze: gradient fade + stacked masked backdrop blurs (2/5/10px)
+       over a fixed bottom strip, so scrolling content melts into the shell colour. */
+    .bottom-haze {
+      display: none; position: fixed; inset: auto 0 0; height: 88px; z-index: 30;
+      pointer-events: none; transform: translateZ(0);
+      background: linear-gradient(to top, rgb(var(--footer-surface) / .94), rgb(var(--footer-surface) / .65) 45%, transparent);
+    }
+    .bottom-haze > span {
+      position: absolute; inset: 0;
+      -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px);
+      -webkit-mask-image: linear-gradient(transparent, black 70%); mask-image: linear-gradient(transparent, black 70%);
+    }
+    .bottom-haze > span:nth-child(2) { top: 30%; -webkit-backdrop-filter: blur(5px); backdrop-filter: blur(5px); }
+    .bottom-haze > span:nth-child(3) { top: 60%; -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); }
+    @media (min-width: 768px) {
+      .bottom-haze { display: block; }
+      /* room to scroll the last row clear of the haze, like the console's fixed footer */
+      main { padding-bottom: 5.25rem; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation: none !important; transition: none !important; }
     }
   </style>
 </head>
 <body>
+  <!-- WhimsLink logo: two chain links bent along a sound wave, on the brand-violet tile.
+       Defined once here and reused in the header and login card below. -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <linearGradient id="wl-tile" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#a78bfa"/>
+        <stop offset=".55" stop-color="#7c3aed"/>
+        <stop offset="1" stop-color="#6d28d9"/>
+      </linearGradient>
+      <clipPath id="wl-clip"><rect width="32" height="32" rx="8"/></clipPath>
+      <symbol id="whimslink-mark" viewBox="0 0 32 32">
+        <rect width="32" height="32" rx="8" fill="url(#wl-tile)"/>
+        <g clip-path="url(#wl-clip)"><ellipse cx="16" cy="-6" rx="20" ry="12" fill="#fff" opacity=".14"/></g>
+        <g fill="none" stroke="#fff" stroke-width="2.6">
+          <rect x="5" y="13" width="11.5" height="8.8" rx="4.4" transform="rotate(-55 10.75 17.4)"/>
+          <rect x="15.5" y="9.8" width="10.5" height="8" rx="4" transform="rotate(-14 20.75 13.8)"/>
+        </g>
+      </symbol>
+    </defs>
+  </svg>
   <header>
     <div class="brand">
-      <div class="brand-mark">W</div>
-      <div><div class="brand-name">WHIMSLINK</div><div class="brand-sub">NODE OVERVIEW</div></div>
+      <svg class="brand-mark" aria-hidden="true" focusable="false"><use href="#whimslink-mark"/></svg>
+      <div class="brand-name">WhimsLink<span class="brand-sep">/</span><span class="brand-sub">Node overview</span></div>
     </div>
-    <div class="connection" id="connection"><i class="dot"></i><span>Disconnected</span></div>
+    <div class="header-right">
+      <nav class="header-links" aria-label="WhimsLink community links">
+        <a class="ghost" href="https://discord.gg/jMcDEjkQNv" target="_blank" rel="noopener noreferrer" title="Support Discord" aria-label="Support Discord (opens in a new tab)">
+          <svg class="icon brand-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.317 4.37a19.79 19.79 0 00-4.885-1.515.074.074 0 00-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 00-5.487 0 12.64 12.64 0 00-.617-1.25.077.077 0 00-.079-.037A19.736 19.736 0 003.677 4.37a.07.07 0 00-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 00.031.057 19.9 19.9 0 005.993 3.03.078.078 0 00.084-.028c.462-.63.874-1.295 1.226-1.994a.076.076 0 00-.041-.106 13.107 13.107 0 01-1.872-.892.077.077 0 01-.008-.128c.126-.094.252-.192.372-.291a.074.074 0 01.078-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 01.078.01c.12.098.246.198.373.292a.077.077 0 01-.006.127 12.3 12.3 0 01-1.873.892.077.077 0 00-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 00.084.028 19.84 19.84 0 006.002-3.03.077.077 0 00.032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 00-.031-.03zM8.02 15.331c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418z"/></svg>
+          <span>Discord</span>
+        </a>
+        <a class="ghost" href="https://github.com/whims00/whimslink" target="_blank" rel="noopener noreferrer" title="WhimsLink on GitHub" aria-label="WhimsLink on GitHub (opens in a new tab)">
+          <svg class="icon brand-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>
+          <span>GitHub</span>
+        </a>
+      </nav>
+      <div class="badge connection" id="connection"><span class="status-square"><span></span></span><span class="label">Disconnected</span></div>
+      <button class="ghost" id="theme-toggle" type="button" aria-label="Switch theme" title="Switch theme">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11z"/></svg>
+        <span>Theme</span>
+      </button>
+    </div>
   </header>
   <main>
-    <form id="login">
-      <h1>Node dashboard</h1>
-      <p>Connect with your WhimsLink node password.</p>
-      <label for="password">Node password</label>
-      <input id="password" type="password" autocomplete="current-password" required>
-      <button type="submit">Connect</button>
-      <div id="login-error" role="status"></div>
-    </form>
-
-    <section id="dashboard">
-      <div class="toolbar">
-        <div class="eyebrow">Live process metrics</div>
-        <div class="toolbar-right">
-          <span id="last-update">Waiting for stats</span>
-          <label class="control-label" for="refresh-rate">Update</label>
-          <div class="interval-control" aria-label="Adjust update interval in 50 millisecond steps">
-            <button class="interval-button" id="refresh-decrease" type="button" aria-label="Decrease update interval by 50 milliseconds" title="Decrease by 50 ms">−</button>
-            <output class="interval-value" id="refresh-rate" aria-label="Update interval" aria-live="polite">1,000 ms</output>
-            <button class="interval-button" id="refresh-increase" type="button" aria-label="Increase update interval by 50 milliseconds" title="Increase by 50 ms">+</button>
+    <form id="login" autocomplete="on">
+      <div class="login-sheet">
+        <div class="login-head">
+          <svg class="login-mark" aria-hidden="true" focusable="false"><use href="#whimslink-mark"/></svg>
+          <p class="eyebrow">Node dashboard</p>
+          <h1>Connect to your node</h1>
+          <p class="lede">Enter the node password to view live process metrics for this WhimsLink server.</p>
+        </div>
+        <div class="login-body">
+          <label class="field" for="password">Node password</label>
+          <input id="password" type="password" autocomplete="current-password" placeholder="••••••••" required>
+          <div class="field-hint">
+            <div id="login-error" role="status" aria-live="polite"></div>
+            <kbd>Enter</kbd>
           </div>
-          <button id="pause" type="button" aria-pressed="false">Pause</button>
-          <button id="refresh" type="button">Refresh</button>
-          <button id="logout" type="button">Disconnect</button>
+          <button class="accent wide" type="submit">Connect</button>
         </div>
       </div>
-      <div class="kpis">
-        <div class="card"><div class="label">Uptime</div><strong class="value mint" id="uptime">—</strong></div>
-        <div class="card"><div class="label">Players</div><strong class="value blue" id="players">—</strong></div>
-        <div class="card"><div class="label">Playing</div><strong class="value violet" id="playing">—</strong></div>
-        <div class="card"><div class="label">Process CPU</div><strong class="value lime" id="cpu-now">—</strong></div>
-        <div class="card"><div class="label">Resident RAM</div><strong class="value" id="ram-now">—</strong></div>
+    </form>
+
+    <section id="dashboard" aria-label="Node metrics">
+      <div class="toolbar">
+        <div>
+          <h1 class="page-title">Node overview</h1>
+          <p class="page-sub">Live process metrics · <span id="last-update">Waiting for stats</span></p>
+        </div>
+        <div class="toolbar-right">
+          <span class="control">
+            <span class="control-label" id="refresh-rate-label">Update every</span>
+            <div class="segmented" role="group" aria-labelledby="refresh-rate-label">
+              <button type="button" data-interval="50" aria-pressed="false" title="Update every 50 milliseconds">50 ms</button>
+              <button type="button" data-interval="250" aria-pressed="true" title="Update every 250 milliseconds">250 ms</button>
+              <button type="button" data-interval="1000" aria-pressed="false" title="Update every 1 second">1 s</button>
+              <button type="button" data-interval="2000" aria-pressed="false" title="Update every 2 seconds">2 s</button>
+            </div>
+          </span>
+          <button id="pause" class="ghost" type="button" aria-pressed="false" title="Pause live updates">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5v14M15 5v14"/></svg>
+            <span>Pause</span>
+          </button>
+          <button id="refresh" type="button" title="Fetch stats now">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 6.3M20 5v6h-6"/></svg>
+            <span>Refresh</span>
+          </button>
+          <button id="logout" class="ghost" type="button" title="Disconnect">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 17l5-5-5-5M20 12H9M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h6"/></svg>
+            <span>Disconnect</span>
+          </button>
+        </div>
       </div>
+
+
       <div class="charts">
-        <article class="chart">
-          <div class="chart-head"><div><h2 class="chart-title">CPU load</h2><div class="chart-current" id="cpu-current">0%</div></div><div class="chart-note">Raw · 250 ms samples</div></div>
-          <canvas id="cpu-chart"></canvas>
-          <div class="legend"><span><i style="--legend:var(--lime)"></i>CPU</span></div>
+        <article class="sheet chart" style="--series:var(--series-1)">
+          <div class="chart-head">
+            <div><h2 class="chart-title">CPU load</h2><div class="chart-current" id="cpu-current">0%</div></div>
+            <div class="chart-meta"><div class="chart-note sample-note">every 250 ms</div></div>
+          </div>
+          <canvas id="cpu-chart" role="img" aria-label="CPU load over time"></canvas>
+          <div class="legend"><span><i style="--legend:var(--series-1)"></i>Process CPU</span><span class="spacer">Last 60 seconds</span></div>
         </article>
-        <article class="chart">
-          <div class="chart-head"><div><h2 class="chart-title">Memory</h2><div class="chart-current" id="memory-current">—</div></div><div class="chart-note">Resident RAM</div></div>
-          <canvas id="memory-chart"></canvas>
-          <div class="legend"><span><i style="--legend:var(--pink)"></i>RSS</span></div>
+        <article class="sheet chart" style="--series:var(--series-2)">
+          <div class="chart-head">
+            <div><h2 class="chart-title">Memory</h2><div class="chart-current" id="memory-current">—</div></div>
+            <div class="chart-meta"><div class="chart-note sample-note">every 250 ms</div></div>
+          </div>
+          <canvas id="memory-chart" role="img" aria-label="Resident memory over time"></canvas>
+          <div class="legend"><span><i style="--legend:var(--series-2)"></i>RSS</span><span class="spacer">Last 60 seconds</span></div>
         </article>
-        <article class="chart">
-          <div class="chart-head"><div><h2 class="chart-title">Players</h2><div class="chart-current" id="players-current">0</div></div><div class="chart-note">Active / playing</div></div>
-          <canvas id="player-chart"></canvas>
-          <div class="legend"><span><i style="--legend:var(--blue)"></i>Active</span><span><i style="--legend:var(--violet)"></i>Playing</span></div>
+        <article class="sheet chart" style="--series:var(--series-3)">
+          <div class="chart-head">
+            <div><h2 class="chart-title">Players</h2><div class="chart-current" id="players-current">0<span class="secondary"> / 0 active</span></div></div>
+            <div class="chart-meta"><div class="chart-note sample-note">every 250 ms</div></div>
+          </div>
+          <canvas id="player-chart" role="img" aria-label="Players over time"></canvas>
+          <div class="legend"><span><i style="--legend:var(--series-4)"></i>Active</span><span><i style="--legend:var(--series-3)"></i>Playing</span><span class="spacer">Last 60 seconds</span></div>
         </article>
-        <article class="chart">
-          <div class="chart-head"><div><h2 class="chart-title">Network</h2><div class="chart-current" id="network-current">—</div></div><div class="chart-note" id="network-status">Sampling…</div></div>
-          <canvas id="network-chart"></canvas>
-          <div class="legend"><span><i style="--legend:#38b8c8"></i>Download Mbps</span><span><i style="--legend:var(--violet)"></i>Upload Mbps</span><span>Host traffic · 1 s samples</span></div>
+        <article class="sheet chart" style="--series:var(--series-5)">
+          <div class="chart-head">
+            <div><h2 class="chart-title">Network</h2><div class="chart-current" id="network-current">—</div></div>
+            <div class="chart-meta"><div class="chart-note" id="network-status">Sampling…</div></div>
+          </div>
+          <canvas id="network-chart" role="img" aria-label="Network traffic over time"></canvas>
+          <div class="legend"><span><i style="--legend:var(--series-5)"></i>Download</span><span><i style="--legend:var(--series-1)"></i>Upload</span><span class="spacer">Mbps · 1 s samples</span></div>
         </article>
       </div>
-      <div class="foot">
-        <div class="foot-item"><div class="label">Resolve mode</div><strong class="foot-value" id="resolve-mode">—</strong></div>
-        <div class="foot-item"><div class="label">Resolved</div><strong class="foot-value" id="resolved">—</strong></div>
-        <div class="foot-item"><div class="label">Failed</div><strong class="foot-value" id="failed">—</strong></div>
-        <div class="foot-item"><div class="label">Free slots</div><strong class="foot-value" id="slots">—</strong></div>
-        <div class="foot-item"><div class="label">Cache entries</div><strong class="foot-value" id="cache-entries">—</strong></div>
-        <div class="foot-item"><div class="label">Cache hits</div><strong class="foot-value" id="cache-hits">—</strong></div>
+
+      <div class="sheet foot">
+        <div class="foot-item"><div class="label">Uptime</div><strong class="foot-value" id="uptime">—</strong></div>
+        <div class="foot-item"><div class="label">Players</div><strong class="foot-value mono" id="players">—</strong></div>
+        <div class="foot-item"><div class="label">Playing</div><strong class="foot-value mono" id="playing">—</strong></div>
+        <div class="foot-item"><div class="label">Resolve mode</div><strong class="foot-value" id="resolve-mode" title="">—</strong></div>
+        <div class="foot-item"><div class="label">Tracks resolved</div><strong class="foot-value mono" id="resolved">—</strong></div>
+        <div class="foot-item"><div class="label">Resolutions failed</div><strong class="foot-value mono" id="failed">—</strong></div>
       </div>
     </section>
   </main>
+  <div class="bottom-haze" aria-hidden="true"><span></span><span></span><span></span></div>
   <script>
     const login = document.querySelector("#login");
     const dashboard = document.querySelector("#dashboard");
     const passwordInput = document.querySelector("#password");
     const connection = document.querySelector("#connection");
+    const pauseButton = document.querySelector("#pause");
+    const themeButton = document.querySelector("#theme-toggle");
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+    const root = document.documentElement;
+    const els = {
+      lastUpdate: document.querySelector("#last-update"),
+      uptime: document.querySelector("#uptime"),
+      players: document.querySelector("#players"),
+      playing: document.querySelector("#playing"),
+      cpuCurrent: document.querySelector("#cpu-current"),
+      memoryCurrent: document.querySelector("#memory-current"),
+      playersCurrent: document.querySelector("#players-current"),
+      resolveMode: document.querySelector("#resolve-mode"),
+      resolved: document.querySelector("#resolved"),
+      failed: document.querySelector("#failed"),
+      networkCurrent: document.querySelector("#network-current"),
+      networkStatus: document.querySelector("#network-status")
+    };
+    const chartTheme = dark => dark
+      ? { text: "#737373", grid: "#262626", axis: "#3f3f46", dot: "#171717" }
+      : { text: "#737373", grid: "#ececec", axis: "#d4d4d4", dot: "#ffffff" };
     const history = { cpu: [], ram: [], players: [], network: [] };
-    const maxPoints = 60;
-    const minRefreshIntervalMs = 50;
-    const maxRefreshIntervalMs = 2000;
-    const refreshIntervalStepMs = 50;
-    const savedRefreshIntervalMs = Number(sessionStorage.getItem("whimslink-refresh-interval"));
-    let refreshIntervalMs = Number.isFinite(savedRefreshIntervalMs)
-      && savedRefreshIntervalMs >= minRefreshIntervalMs
-      && savedRefreshIntervalMs <= maxRefreshIntervalMs
-      ? Math.round(savedRefreshIntervalMs / refreshIntervalStepMs) * refreshIntervalStepMs
-      : 1000;
+    // Charts share one real-time axis: the last 60 seconds. Points are placed by
+    // their sample timestamp, so spacing is time-proportional (50 ms updates pack
+    // close together, 2 s updates spread out) instead of always filling the width.
+    const WINDOW_MS = 60000;
+    const maxPoints = 3600;
+    const REFRESH_PRESETS = [50, 250, 1000, 2000];
+    const intervalLabel = ms => ms === 1000 ? "1 s" : ms === 2000 ? "2 s" : `${ms} ms`;
+    // Persist in localStorage: sessionStorage resets with every tab, which
+    // silently snapped the panel back to the old 1000 ms default. An older
+    // sessionStorage value is migrated, snapped to the nearest preset.
+    const savedIntervalMs = Number(
+      localStorage.getItem("whimslink-refresh-interval")
+      ?? sessionStorage.getItem("whimslink-refresh-interval")
+    );
+    let refreshIntervalMs = REFRESH_PRESETS.reduce((best, ms) =>
+      Number.isFinite(savedIntervalMs) && Math.abs(ms - savedIntervalMs) < Math.abs(best - savedIntervalMs) ? ms : best,
+      REFRESH_PRESETS[1]);
     let password = sessionStorage.getItem("whimslink-password") || "";
     let timer;
     let paused = false;
     let refreshing = false;
-    let lastCpuSampleAt = null;
+    let lastSampleAt = null;
 
+    /* ---------- theme (console.altare.gg style) ---------- */
+    const SUN = "M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6L7 7M17 17l1.4 1.4M5.6 18.4L7 17M17 7l1.4-1.4M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7z";
+    const MOON = "M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11z";
+    function isDark() {
+      return root.classList.contains("dark");
+    }
+    function syncTheme() {
+      const dark = isDark();
+      themeMeta.setAttribute("content", dark ? "#0a0a0a" : "#ffffff");
+      const label = dark ? "Switch to light theme" : "Switch to dark theme";
+      themeButton.setAttribute("aria-label", label);
+      themeButton.title = label;
+      themeButton.querySelector("span").textContent = dark ? "Light" : "Dark";
+      themeButton.querySelector("path").setAttribute("d", dark ? SUN : MOON);
+    }
+    function applyTheme(choice) {
+      const dark = choice === "dark"
+        || (choice === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      root.classList.toggle("dark", dark);
+      root.dataset.theme = dark ? "dark" : "light";
+      try { localStorage.setItem("whimslink-theme", choice); } catch {}
+      syncTheme();
+      redraw();
+    }
+    themeButton.addEventListener("click", () => applyTheme(isDark() ? "light" : "dark"));
+    window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", event => {
+      let choice = "system";
+      try { choice = localStorage.getItem("whimslink-theme") || "system"; } catch {}
+      if (choice !== "system") return;
+      root.classList.toggle("dark", event.matches);
+      root.dataset.theme = event.matches ? "dark" : "light";
+      syncTheme();
+      redraw();
+    });
+
+    let loopGeneration = 0;
     function scheduleRefresh() {
-      clearInterval(timer);
-      if (password && !paused) {
-        timer = setInterval(refresh, refreshIntervalMs);
-      }
+      clearTimeout(timer);
+      const generation = ++loopGeneration;
+      if (!password || paused) return;
+      const loop = async () => {
+        const startedAt = Date.now();
+        await refresh();
+        if (!password || paused || generation !== loopGeneration) return;
+        // Next tick so the period (start-to-start) is the chosen interval,
+        // even when the fetch itself takes part of it.
+        timer = setTimeout(loop, Math.max(0, refreshIntervalMs - (Date.now() - startedAt)));
+      };
+      timer = setTimeout(loop, refreshIntervalMs);
     }
 
     function updateRefreshControl() {
-      document.querySelector("#refresh-rate").textContent = `${refreshIntervalMs.toLocaleString()} ms`;
-      document.querySelector("#refresh-decrease").disabled = refreshIntervalMs <= minRefreshIntervalMs;
-      document.querySelector("#refresh-increase").disabled = refreshIntervalMs >= maxRefreshIntervalMs;
+      document.querySelectorAll("[data-interval]").forEach(button => {
+        button.setAttribute("aria-pressed", String(Number(button.dataset.interval) === refreshIntervalMs));
+      });
+      document.querySelectorAll(".sample-note").forEach(note => {
+        note.textContent = `every ${intervalLabel(refreshIntervalMs)}`;
+      });
     }
 
-    function adjustRefreshInterval(change) {
-      refreshIntervalMs = Math.max(
-        minRefreshIntervalMs,
-        Math.min(maxRefreshIntervalMs, refreshIntervalMs + change)
-      );
-      sessionStorage.setItem("whimslink-refresh-interval", String(refreshIntervalMs));
+    function setRefreshInterval(ms) {
+      refreshIntervalMs = ms;
+      try { localStorage.setItem("whimslink-refresh-interval", String(ms)); } catch {}
       updateRefreshControl();
       scheduleRefresh();
     }
@@ -279,66 +660,187 @@
       const days = Math.floor(seconds / 86400); seconds %= 86400;
       const hours = Math.floor(seconds / 3600); seconds %= 3600;
       const minutes = Math.floor(seconds / 60); seconds %= 60;
-      return `${days}d ${hours}h ${minutes}m ${seconds}s`;
+      const parts = [[days, "d"], [hours, "h"], [minutes, "m"], [seconds, "s"]]
+        .filter(([value], index) => value > 0 || index === 3 || days > 0);
+      return parts
+        .map(([value, unit], index) => `<span>${value}<small>${unit}</small></span>${index < parts.length - 1 ? " " : ""}`)
+        .join("");
+    }
+    function hexToRgb(hex) {
+      const value = parseInt(hex.replace("#", ""), 16);
+      return `${(value >> 16) & 255} ${(value >> 8) & 255} ${value & 255}`;
     }
     function addPoint(series, point) {
       series.push(point);
-      if (series.length > maxPoints) series.shift();
+      const cutoff = point[0] - WINDOW_MS;
+      // Keep the newest point older than the cutoff as an anchor: the line
+      // segment from it crosses the left wall (xy clamps it there), so the
+      // trace stays welded to the wall as it scrolls. Dropping it the moment
+      // it crosses left a gap between the wall and the next point that never
+      // quite closed up.
+      while (series.length > 1 && series[1][0] < cutoff) series.shift();
+      if (series.length > maxPoints) series.splice(0, series.length - maxPoints);
     }
-    function draw(id, lines, colors, maxValue) {
+    function addArea(ctx, points, rgb, plot, maxValue, xy) {
+      if (points.length < 2) return;
+      const [r, g, b] = rgb.split(" ").map(Number);
+      ctx.beginPath();
+      ctx.moveTo(xy(points[0])[0], plot.y + plot.height);
+      points.forEach(point => {
+        const [x, y] = xy(point);
+        ctx.lineTo(x, y);
+      });
+      ctx.lineTo(xy(points[points.length - 1])[0], plot.y + plot.height);
+      ctx.closePath();
+      const gradient = ctx.createLinearGradient(0, plot.y, 0, plot.y + plot.height);
+      gradient.addColorStop(0, `rgba(${r}, ${g}, ${b}, .16)`);
+      gradient.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
+      ctx.fillStyle = gradient;
+      ctx.fill();
+    }
+    // A 60 s window at 50 ms sampling holds 1200 points, far more than the
+    // canvas has pixels; draw every nth point so fast intervals stay cheap.
+    function thin(points, maxPoints) {
+      if (points.length <= maxPoints) return points;
+      const step = Math.ceil(points.length / maxPoints);
+      const out = points.filter((_, index) => index % step === 0);
+      if (out[out.length - 1] !== points[points.length - 1]) out.push(points[points.length - 1]);
+      return out;
+    }
+    function draw(id, lines, colors, maxValue, options = {}) {
       const canvas = document.getElementById(id);
       const box = canvas.getBoundingClientRect();
       if (!box.width || !box.height) return;
+      const theme = chartTheme(isDark());
       const ratio = window.devicePixelRatio || 1;
-      canvas.width = Math.floor(box.width * ratio);
-      canvas.height = Math.floor(box.height * ratio);
-      const ctx = canvas.getContext("2d");
-      ctx.scale(ratio, ratio);
-      const width = box.width, height = box.height;
-      const pad = { left: 30, right: 7, top: 8, bottom: 8 };
-      const plotWidth = width - pad.left - pad.right, plotHeight = height - pad.top - pad.bottom;
-      ctx.font = "10px system-ui"; ctx.textBaseline = "middle";
-      ctx.strokeStyle = "rgba(174,211,199,.09)"; ctx.fillStyle = "#71827e"; ctx.lineWidth = 1;
-      for (let n = 0; n <= 4; n++) {
-        const y = pad.top + plotHeight * n / 4;
-        ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(width - pad.right, y); ctx.stroke();
-        const axisPrecision = maxValue < 1 ? 2 : maxValue < 10 ? 1 : 0;
-        ctx.fillText((maxValue * (1 - n / 4)).toFixed(axisPrecision), 1, y);
+      const pixelWidth = Math.floor(box.width * ratio), pixelHeight = Math.floor(box.height * ratio);
+      // Resizing a canvas reallocates its backing store; only do it on a real
+      // size change so redraws at fast intervals stay cheap.
+      if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+        canvas.width = pixelWidth;
+        canvas.height = pixelHeight;
       }
-      lines.forEach((values, line) => {
-        ctx.beginPath(); ctx.strokeStyle = colors[line]; ctx.lineWidth = 2;
-        values.forEach((value, index) => {
-          const x = pad.left + (values.length < 2 ? plotWidth : plotWidth * index / (values.length - 1));
-          const y = pad.top + plotHeight * (1 - Math.min(maxValue, Math.max(0, value)) / maxValue);
+      const ctx = canvas.getContext("2d");
+      ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      // Setting canvas.width used to clear it implicitly; now that resizes are
+      // skipped when the size is unchanged, clear explicitly or each frame
+      // paints over the last, smearing shifted copies across the chart.
+      ctx.clearRect(0, 0, box.width, box.height);
+      const width = box.width, height = box.height;
+      const pad = { left: options.axisWidth || 34, right: 4, top: 8, bottom: 6 };
+      const plot = { x: pad.left, y: pad.top, width: Math.max(1, width - pad.left - pad.right), height: Math.max(1, height - pad.top - pad.bottom) };
+      ctx.font = '11px "Mona Sans Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.textBaseline = "middle";
+      const ticks = 4;
+      for (let n = 0; n <= ticks; n++) {
+        const y = Math.round(plot.y + plot.height * n / ticks) + .5;
+        ctx.strokeStyle = n === ticks ? theme.axis : theme.grid;
+        ctx.beginPath(); ctx.moveTo(plot.x, y); ctx.lineTo(width - pad.right, y); ctx.stroke();
+        if (n < ticks) {
+          ctx.fillStyle = theme.text;
+          ctx.textAlign = "right";
+          const precision = options.precision ?? (maxValue < 1 ? 2 : maxValue < 10 ? 1 : 0);
+          ctx.fillText((maxValue * (1 - n / ticks)).toFixed(precision), plot.x - 8, y);
+        }
+      }
+      ctx.textAlign = "left";
+      // Latest sample is the right edge; x is proportional to sample age so the
+      // spacing between points is their real time apart at any refresh interval.
+      const end = Math.max(0, ...lines.flatMap(line => line.map(point => point[0])));
+      const start = end - WINDOW_MS;
+      const xy = ([time, value]) => [
+        plot.x + plot.width * Math.min(1, Math.max(0, (time - start) / WINDOW_MS)),
+        plot.y + plot.height * (1 - Math.min(maxValue, Math.max(0, value)) / maxValue)
+      ];
+      // If the trace starts a whisker inside the left wall (e.g. the network
+      // series, rebuilt from the server's 59 s of 1 s samples against the
+      // 60 s window), extend it flat to the wall so no gap opens up. Early
+      // on, when the first point is far from the wall, leave it alone.
+      const extended = lines.map(points => {
+        if (!points.length) return points;
+        const inset = points[0][0] - start;
+        return inset > 0 && inset <= 1500 ? [[start, points[0][1]], ...points] : points;
+      });
+      const drawn = extended.map(points => thin(points, Math.max(2, Math.floor(plot.width * 2))));
+      if (options.fillIndex !== undefined && drawn[options.fillIndex] && colors[options.fillIndex]) {
+        addArea(ctx, drawn[options.fillIndex], hexToRgb(colors[options.fillIndex]), plot, maxValue, xy);
+      }
+      drawn.forEach((points, line) => {
+        if (!points.length) return;
+        ctx.beginPath(); ctx.strokeStyle = colors[line]; ctx.lineWidth = 1.75;
+        ctx.lineJoin = "round"; ctx.lineCap = "round";
+        points.forEach((point, index) => {
+          const [x, y] = xy(point);
           if (index === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
         });
         ctx.stroke();
-        if (values.length === 1) {
-          const value = values[0];
-          const x = pad.left + plotWidth;
-          const y = pad.top + plotHeight * (1 - Math.min(maxValue, Math.max(0, value)) / maxValue);
-          ctx.beginPath();
-          ctx.fillStyle = colors[line];
-          ctx.arc(x, y, 3, 0, Math.PI * 2);
-          ctx.fill();
-        }
+        const [x, y] = xy(points[points.length - 1]);
+        ctx.beginPath(); ctx.arc(x, y, 4.5, 0, Math.PI * 2); ctx.fillStyle = theme.dot; ctx.fill();
+        ctx.beginPath(); ctx.arc(x, y, 2.5, 0, Math.PI * 2); ctx.fillStyle = colors[line]; ctx.fill();
+      });
+    }
+    // Round axis ceilings up to 1/2/5 x 10^n so the scale stops jittering
+    // every time a new peak lands.
+    function niceCeil(value) {
+      if (!(value > 0)) return 1;
+      const power = 10 ** Math.floor(Math.log10(value));
+      const scaled = value / power;
+      return (scaled <= 1 ? 1 : scaled <= 2 ? 2 : scaled <= 2.5 ? 2.5 : scaled <= 5 ? 5 : 10) * power;
+    }
+    // Trailing moving average for display only; headline numbers stay raw.
+    function smoothed(series, window) {
+      if (window <= 1 || series.length < 2) return series;
+      return series.map((point, index) => {
+        const from = Math.max(0, index - window + 1);
+        let sum = 0;
+        for (let i = from; i <= index; i++) sum += series[i][1];
+        return [point[0], sum / (index - from + 1)];
       });
     }
     function redraw() {
-      const cpuMax = Math.min(100, Math.max(1, ...history.cpu) * 1.15);
-      draw("cpu-chart", [history.cpu], ["#d3f879"], cpuMax);
-      const ramMax = Math.max(1, ...history.ram) * 1.15;
-      draw("memory-chart", [history.ram], ["#ff83b7"], ramMax);
-      const playerMax = Math.max(1, ...history.players.flatMap(point => point)) * 1.15;
+      const valuesOf = series => series.map(point => point[1]);
+      // ~250 ms of averaging: at 50 ms sampling this takes the jagged
+      // allocator steps out of CPU/RAM; at 1-2 s intervals it is a no-op.
+      const smoothWindow = Math.max(1, Math.min(9, Math.round(250 / refreshIntervalMs)));
+      const cpuMax = Math.min(100, niceCeil(Math.max(1, ...valuesOf(history.cpu)) * 1.15));
+      const accent = isDark() ? "#a78bfa" : "#7c3aed";
+      draw("cpu-chart", [smoothed(history.cpu, smoothWindow)], [accent], cpuMax, { fillIndex: 0 });
+      const ramMax = niceCeil(Math.max(1, ...valuesOf(history.ram)) * 1.15);
+      draw("memory-chart", [smoothed(history.ram, smoothWindow)], ["#38bdf8"], ramMax, { fillIndex: 0 });
+      const playerMax = niceCeil(Math.max(1, ...history.players.flatMap(point => point[1])) * 1.15);
       draw("player-chart", [
-        history.players.map(point => point[0]),
-        history.players.map(point => point[1])
-      ], ["#82bfff", "#c09bff"], playerMax);
-      const networkMax = Math.max(1, ...history.network.flatMap(point => point)) * 1.15;
+        history.players.map(point => [point[0], point[1][0]]),
+        history.players.map(point => [point[0], point[1][1]])
+      ], ["#737373", isDark() ? "#f472b6" : "#db2777"], playerMax, { precision: playerMax < 5 ? 1 : 0 });
+      const networkMax = niceCeil(Math.max(1, ...history.network.flatMap(point => point[1])) * 1.15);
       draw("network-chart", [
-        history.network.map(point => point[0]),
-        history.network.map(point => point[1])
-      ], ["#38b8c8", "#c09bff"], networkMax);
+        history.network.map(point => [point[0], point[1][0]]),
+        history.network.map(point => [point[0], point[1][1]])
+      ], ["#34d399", accent], networkMax, { axisWidth: 44, fillIndex: 0 });
+    }
+    // Painting is capped at one pass per animation frame; fetches still land
+    // (and update the numbers) at the full chosen interval.
+    let redrawQueued = false;
+    function queueRedraw() {
+      if (redrawQueued) return;
+      redrawQueued = true;
+      requestAnimationFrame(() => { redrawQueued = false; redraw(); });
+    }
+    function setConnection(state, text) {
+      connection.classList.toggle("online", state === "online");
+      connection.classList.toggle("offline", state === "offline");
+      connection.lastElementChild.textContent = text;
+    }
+    function setPaused(value) {
+      paused = value;
+      pauseButton.querySelector("span").textContent = paused ? "Resume" : "Pause";
+      pauseButton.title = paused ? "Resume live updates" : "Pause live updates";
+      pauseButton.setAttribute("aria-pressed", String(paused));
+    }
+    function showLogin(message = "") {
+      dashboard.classList.remove("active");
+      login.hidden = false;
+      document.querySelector("#login-error").textContent = message;
     }
     async function refresh() {
       if (!password || refreshing) return;
@@ -351,71 +853,73 @@
         if (response.status === 401) throw new Error("Incorrect node password.");
         if (!response.ok) throw new Error(`Stats request failed (${response.status}).`);
         const stats = await response.json();
+        const now = Date.now();
         const cpu = Math.min(100, (stats.cpu?.lavalinkLoad || 0) * 100);
         const ram = stats.memory?.processResident ?? stats.memory?.used ?? 0;
         const players = stats.players || 0, playing = stats.playingPlayers || 0;
         login.hidden = true;
         dashboard.classList.add("active");
-        connection.classList.add("online");
-        connection.lastElementChild.textContent = "Live";
-        document.querySelector("#last-update").textContent = `Updated ${new Date().toLocaleTimeString()}`;
-        document.querySelector("#uptime").textContent = formatUptime(stats.uptime || 0);
-        document.querySelector("#players").textContent = players;
-        document.querySelector("#playing").textContent = playing;
-        document.querySelector("#cpu-now").textContent = `${cpu.toFixed(2)}%`;
-        if (Number.isFinite(stats.cpu?.sampledAt) && stats.cpu.sampledAt !== lastCpuSampleAt) {
-          lastCpuSampleAt = stats.cpu.sampledAt;
-          addPoint(history.cpu, cpu);
+        if (!paused) setConnection("online", "Live");
+        els.lastUpdate.textContent = `Updated ${new Date().toLocaleTimeString()}`;
+        els.uptime.innerHTML = formatUptime(stats.uptime || 0);
+        els.players.textContent = players;
+        els.playing.textContent = playing;
+        // One log point per fresh server sample (the server samples every 50 ms),
+        // stamped with receipt time so spacing is real elapsed time.
+        const sampledAt = stats.cpu?.sampledAt;
+        const freshSample = !Number.isFinite(sampledAt) || sampledAt !== lastSampleAt;
+        if (freshSample) {
+          lastSampleAt = Number.isFinite(sampledAt) ? sampledAt : lastSampleAt;
+          addPoint(history.cpu, [now, cpu]);
         }
-        document.querySelector("#cpu-current").textContent = `${cpu.toFixed(2)}%`;
-        document.querySelector("#ram-now").textContent = formatBytes(ram);
-        document.querySelector("#memory-current").textContent = formatBytes(ram);
-        document.querySelector("#players-current").textContent = `${players} / ${playing}`;
-        document.querySelector("#resolve-mode").textContent = stats.resolve?.mode ?? "—";
-        document.querySelector("#resolved").textContent = stats.resolve?.resolved ?? 0;
-        document.querySelector("#failed").textContent = stats.resolve?.failed ?? 0;
-        document.querySelector("#slots").textContent = stats.resolve?.freeSlots ?? "—";
+        els.cpuCurrent.textContent = `${cpu.toFixed(2)}%`;
+        els.memoryCurrent.textContent = formatBytes(ram);
+        els.playersCurrent.innerHTML = `${playing}<span class="secondary"> / ${players} active</span>`;
+        const mode = stats.resolve?.mode ?? "—";
+        els.resolveMode.textContent = mode;
+        els.resolveMode.title = stats.resolve?.freeSlots != null
+          ? `${mode} · ${stats.resolve.freeSlots} free slots`
+          : mode;
+        els.resolved.textContent = stats.resolve?.resolved ?? 0;
+        els.failed.textContent = stats.resolve?.failed ?? 0;
         const network = stats.network || {};
         const traffic = stats.traffic || {};
         const download = Number.isFinite(traffic.downloadMbps) ? traffic.downloadMbps : null;
         const upload = Number.isFinite(traffic.uploadMbps) ? traffic.uploadMbps : null;
         const downloadText = download === null ? "—" : `${download.toFixed(1)} Mbps`;
         const uploadText = upload === null ? "—" : `${upload.toFixed(1)} Mbps`;
-        document.querySelector("#network-current").textContent = `↓ ${downloadText} · ↑ ${uploadText}`;
+        els.networkCurrent.innerHTML =
+          `<span class="muted">↓</span> ${downloadText} <span class="muted">·</span> <span class="muted">↑</span> ${uploadText}`;
         const networkHistory = Array.isArray(traffic.history) ? traffic.history : [];
         history.network = networkHistory
           .filter(entry => Number.isFinite(entry.downloadMbps) && Number.isFinite(entry.uploadMbps))
-          .map(entry => [entry.downloadMbps, entry.uploadMbps]);
+          .map((entry, index, entries) => [
+            Number.isFinite(entry.timestamp) ? entry.timestamp : now - (entries.length - 1 - index) * 1000,
+            [entry.downloadMbps, entry.uploadMbps]
+          ]);
         if (history.network.length > maxPoints) history.network = history.network.slice(-maxPoints);
         const latency = Number.isFinite(network.latencyMs) ? network.latencyMs : null;
-        const networkStatus = document.querySelector("#network-status");
-        networkStatus.textContent = !history.network.length
+        els.networkStatus.textContent = !history.network.length
           ? "Sampling…"
           : latency === null
-            ? (network.error ? "Live · Probe failed" : "Live traffic")
-            : `Live · ${latency.toFixed(0)} ms · ${network.rating || "unknown"}`;
-        networkStatus.title = network.error || "";
-        const cache = stats.cache || {};
-        const entries = ["metadata", "isrc", "tracks"].reduce((sum, key) => sum + (cache[key]?.entries || 0), 0);
-        const hits = ["metadata", "isrc", "tracks"].reduce((sum, key) => sum + (cache[key]?.hits || 0), 0);
-        document.querySelector("#cache-entries").textContent = entries;
-        document.querySelector("#cache-hits").textContent = hits;
-        addPoint(history.ram, ram / 1048576);
-        addPoint(history.players, [players, playing]);
-        redraw();
+            ? (network.error ? "Probe failed" : "Live traffic")
+            : `${latency.toFixed(0)} ms · ${network.rating || "unknown"}`;
+        els.networkStatus.title = network.error || "";
+        els.networkStatus.classList.toggle("bad", Boolean(network.error));
+        if (freshSample) addPoint(history.ram, [now, ram / 1048576]);
+        addPoint(history.players, [now, [players, playing]]);
+        queueRedraw();
       } catch (error) {
-        connection.classList.remove("online");
-        connection.lastElementChild.textContent = "Offline";
+        setConnection("offline", "Offline");
         if (!dashboard.classList.contains("active")) {
           document.querySelector("#login-error").textContent = error.message;
         } else {
-          document.querySelector("#last-update").textContent = error.message;
+          els.lastUpdate.textContent = error.message;
         }
         if (error.message === "Incorrect node password.") {
           sessionStorage.removeItem("whimslink-password");
           password = "";
-          dashboard.classList.remove("active");
-          login.hidden = false;
+          showLogin(error.message);
           scheduleRefresh();
         }
       } finally {
@@ -430,37 +934,41 @@
       await refresh();
       scheduleRefresh();
     });
-    document.querySelector("#refresh-decrease").addEventListener("click", () => {
-      adjustRefreshInterval(-refreshIntervalStepMs);
+    document.querySelectorAll("[data-interval]").forEach(button => {
+      button.addEventListener("click", () => setRefreshInterval(Number(button.dataset.interval)));
     });
-    document.querySelector("#refresh-increase").addEventListener("click", () => {
-      adjustRefreshInterval(refreshIntervalStepMs);
+    // Browsers throttle timers in hidden tabs; catch up immediately on return.
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && password && !paused) { refresh(); scheduleRefresh(); }
     });
     document.querySelector("#refresh").addEventListener("click", refresh);
-    document.querySelector("#pause").addEventListener("click", event => {
-      paused = !paused;
-      event.currentTarget.textContent = paused ? "Resume" : "Pause";
-      event.currentTarget.setAttribute("aria-pressed", String(paused));
+    pauseButton.addEventListener("click", () => {
+      setPaused(!paused);
       if (paused) {
-        clearInterval(timer);
-        document.querySelector("#last-update").textContent = "Updates paused";
+        clearTimeout(timer);
+        setConnection("online", "Paused");
+        els.lastUpdate.textContent = "Updates paused";
       } else {
+        if (password) setConnection("online", "Live");
         refresh();
         scheduleRefresh();
       }
     });
     document.querySelector("#logout").addEventListener("click", () => {
       sessionStorage.removeItem("whimslink-password");
-      password = ""; paused = false; clearInterval(timer);
-      dashboard.classList.remove("active"); login.hidden = false;
+      password = ""; clearTimeout(timer);
+      setPaused(false);
+      showLogin();
       passwordInput.value = "";
-      document.querySelector("#pause").textContent = "Pause";
-      document.querySelector("#pause").setAttribute("aria-pressed", "false");
-      connection.classList.remove("online");
-      connection.lastElementChild.textContent = "Disconnected";
+      setConnection("idle", "Disconnected");
     });
     window.addEventListener("resize", redraw);
+    if (window.ResizeObserver) {
+      const chartObserver = new ResizeObserver(() => redraw());
+      document.querySelectorAll(".chart canvas").forEach(canvas => chartObserver.observe(canvas));
+    }
     updateRefreshControl();
+    syncTheme();
     if (password) {
       passwordInput.value = password;
       refresh().then(scheduleRefresh);

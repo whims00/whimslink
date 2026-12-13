@@ -55,14 +55,17 @@ async fn run_socket(
         "Client connected: {client_name} (user {user_id}, session {session_id})."
     );
 
-    let ready = json!({ "op": "ready", "resumed": false, "sessionId": session_id }).to_string();
-    if socket.send(Message::Text(ready)).await.is_err() {
-        return;
-    }
-
-    // Register this session so playback can push TrackStart/TrackEnd events back.
+    // Register the session before sending "ready": clients act on ready
+    // immediately (session PATCH, player updates), and those REST calls must
+    // already find the session instead of racing the registration below.
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
     state.sessions.register(&session_id, &user_id, tx);
+
+    let ready = json!({ "op": "ready", "resumed": false, "sessionId": session_id }).to_string();
+    if socket.send(Message::Text(ready)).await.is_err() {
+        state.sessions.unregister(&session_id);
+        return;
+    }
 
     // Drive the socket and the playback event channel in one task: incoming
     // frames from the client are ignored (heartbeats answered), while anything

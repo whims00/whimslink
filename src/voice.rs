@@ -143,9 +143,26 @@ pub struct VoiceManager {
 impl VoiceManager {
     /// Creates or updates the voice connection for a guild. Player updates are
     /// full snapshots, so an unchanged voice block must not reconnect.
-    pub fn ensure(&self, credentials: VoiceCredentials, sessions: &Sessions) -> VoiceHandle {
+    pub fn ensure(&self, mut credentials: VoiceCredentials, sessions: &Sessions) -> VoiceHandle {
         let guild = credentials.guild_id.clone();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Some clients resend voice credentials without channelId/userId
+        // (the standard Lavalink voice object only carries token, sessionId
+        // and endpoint). DAVE needs the real snowflakes for its MLS group id,
+        // so reuse the ones already known for this guild instead of
+        // overwriting them with "".
+        if let Some(existing) = inner.get(&guild).map(|entry| entry.credentials.clone()) {
+            if credentials.channel_id.parse::<u64>().is_err()
+                && existing.channel_id.parse::<u64>().is_ok()
+            {
+                credentials.channel_id = existing.channel_id;
+            }
+            if credentials.user_id.parse::<u64>().is_err()
+                && existing.user_id.parse::<u64>().is_ok()
+            {
+                credentials.user_id = existing.user_id;
+            }
+        }
         if let Some(entry) = inner.get_mut(&guild) {
             if entry.credentials == credentials {
                 return entry.handle.clone();
@@ -330,6 +347,19 @@ async fn wait_for_new_credentials(
     }
 }
 
+/// Which required snowflake field is missing/invalid in these credentials,
+/// if any. DAVE cannot start without both, and retrying the same
+/// credentials will always fail the same way.
+fn invalid_credential_field(credentials: &VoiceCredentials) -> Option<&'static str> {
+    if credentials.channel_id.parse::<u64>().is_err() {
+        Some("channelId")
+    } else if credentials.user_id.parse::<u64>().is_err() {
+        Some("user id")
+    } else {
+        None
+    }
+}
+
 fn emit_closed(sessions: &Sessions, credentials: &VoiceCredentials, code: u16, reason: &str) {
     sessions.send(
         &credentials.lavalink_session,
@@ -360,6 +390,28 @@ async fn run_voice(
         let Some(credentials) = credentials_rx.borrow().clone() else {
             break;
         };
+        // Bad credentials are deterministic: connecting would only fail at
+        // DAVE init, over and over. Skip the retry loop and wait for the
+        // client to hand over a corrected voice update instead.
+        if let Some(field) = invalid_credential_field(&credentials) {
+            warn!(
+                tag = "voice",
+                "Voice connection for guild {} not started: credentials are missing a valid {field}. The client must send voice.channelId (the standard Lavalink voice object omits it, but DAVE needs the real channel snowflake). Waiting for new voice credentials.",
+                credentials.guild_id
+            );
+            emit_closed(
+                &sessions,
+                &credentials,
+                1006,
+                &format!("missing valid {field}"),
+            );
+            if !wait_for_new_credentials(&mut credentials_rx, &mut shutdown).await {
+                break;
+            }
+            backoff = 1;
+            failures = 0;
+            continue;
+        }
         let result = voice_session(
             &credentials,
             &mut audio_rx,
@@ -1047,11 +1099,11 @@ impl DaveState {
         let user_id = credentials
             .user_id
             .parse::<u64>()
-            .map_err(|_| "the bot user id is not a snowflake".to_string())?;
+            .map_err(|_| "the bot user id is missing or not a snowflake".to_string())?;
         let channel_id = credentials
             .channel_id
             .parse::<u64>()
-            .map_err(|_| "the voice channel id is not a snowflake".to_string())?;
+            .map_err(|_| "voice credentials have no valid channelId (client must send voice.channelId)".to_string())?;
         let session = DaveSession::new(version, user_id, channel_id, None)
             .map_err(|error| format!("{error}"))?;
         Ok(Self {
@@ -1229,6 +1281,30 @@ mod tests {
         assert_eq!(opus_duration_ms(&[0b0111_0000, 0x01]), 10.0);
         // Empty packets are treated as 20 ms.
         assert_eq!(opus_duration_ms(&[]), 20.0);
+    }
+
+    #[test]
+    fn missing_snowflakes_are_reported_as_invalid_credentials() {
+        let credentials = |channel_id: &str, user_id: &str| VoiceCredentials {
+            guild_id: "1".into(),
+            lavalink_session: "s".into(),
+            voice_session: "vs".into(),
+            channel_id: channel_id.into(),
+            user_id: user_id.into(),
+            token: "t".into(),
+            endpoint: "e".into(),
+        };
+        // The standard Lavalink voice object has no channelId: after a node
+        // restart a resend built from it reaches us with "".
+        assert_eq!(
+            invalid_credential_field(&credentials("", "42")),
+            Some("channelId")
+        );
+        assert_eq!(
+            invalid_credential_field(&credentials("123", "")),
+            Some("user id")
+        );
+        assert_eq!(invalid_credential_field(&credentials("123", "42")), None);
     }
 
     #[test]

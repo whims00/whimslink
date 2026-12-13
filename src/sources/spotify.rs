@@ -2,6 +2,7 @@
 use crate::{
     cache::{CacheStats, SingleFlight, TtlCache},
     config::{CacheConfig, ResolveConfig, ResolveMode, SpotifyConfig},
+    logger,
     sources::{track::Track, youtube::YoutubeSource},
 };
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
@@ -349,6 +350,8 @@ impl SpotifySource {
         tokio::spawn(async move {
             let _permit = permit;
             let mut resolved = 0usize;
+            let progress =
+                logger::progress_line("resolve", targets.len(), "Prefetching Spotify tracks");
             for chunk in targets.chunks(4) {
                 let mut tasks = JoinSet::new();
                 for track in chunk {
@@ -360,13 +363,16 @@ impl SpotifySource {
                     if matches!(joined, Ok(true)) {
                         resolved += 1;
                     }
+                    progress.inc();
                 }
             }
-            debug!(
-                tag = "resolve",
+            let summary = format!(
                 "Prefetched {resolved} track(s) in {}ms.",
                 started.elapsed().as_millis()
             );
+            progress.finish(summary, |summary| {
+                debug!(tag = "resolve", "{summary}");
+            });
         });
     }
 

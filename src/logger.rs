@@ -1,11 +1,17 @@
 // whimslink/src/logger.rs
 use chrono::Local;
-use std::{fmt, io::IsTerminal};
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
+use std::{
+    fmt,
+    io::{self, IsTerminal, Write},
+    sync::{Arc, Mutex, OnceLock},
+};
 use tracing::{
     field::{Field, Visit},
-    Event, Level, Subscriber,
+    Event, Level, Metadata, Subscriber,
 };
 use tracing_subscriber::{
+    fmt::writer::MakeWriter,
     fmt::{format::Writer, FmtContext, FormatEvent, FormatFields},
     registry::LookupSpan,
     EnvFilter,
@@ -64,6 +70,7 @@ fn system_color(name: &str) -> Option<Color> {
     })
 }
 
+#[derive(Clone, Copy)]
 struct Pretty {
     color: bool,
     truecolor: bool,
@@ -243,10 +250,249 @@ pub fn init(level: &str) {
     let truecolor = std::env::var("COLORTERM")
         .map(|v| v.contains("truecolor") || v.contains("24bit"))
         .unwrap_or(false);
-    tracing_subscriber::fmt()
+    let subscriber = tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("info")))
-        .event_format(Pretty { color, truecolor })
-        .init();
+        .event_format(Pretty { color, truecolor });
+    if std::io::stdout().is_terminal() {
+        let output = InteractiveOutput::new(
+            MultiProgress::with_draw_target(ProgressDrawTarget::stdout()),
+            Pretty { color, truecolor },
+        );
+        let _ = INTERACTIVE_OUTPUT.set(output.clone());
+        subscriber
+            .with_writer(InteractiveMakeWriter { output })
+            .init();
+    } else {
+        subscriber.init();
+    }
+}
+
+static INTERACTIVE_OUTPUT: OnceLock<InteractiveOutput> = OnceLock::new();
+
+#[derive(Clone)]
+struct InteractiveOutput {
+    multi: MultiProgress,
+    pretty: Pretty,
+    repeated: Arc<Mutex<Option<RepeatedLog>>>,
+}
+
+struct RepeatedLog {
+    key: String,
+    line: String,
+    count: usize,
+    bar: ProgressBar,
+}
+
+impl InteractiveOutput {
+    fn new(multi: MultiProgress, pretty: Pretty) -> Self {
+        Self {
+            multi,
+            pretty,
+            repeated: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn write_event(&self, level: Level, target: &str, formatted: &str) -> io::Result<()> {
+        let line = formatted.trim_end_matches(['\r', '\n']).to_owned();
+        let key = format!("{level}\0{target}\0{}", without_timestamp(&line));
+        let mut repeated = self
+            .repeated
+            .lock()
+            .expect("interactive logger mutex poisoned");
+
+        if let Some(previous) = repeated.as_mut().filter(|previous| previous.key == key) {
+            previous.count += 1;
+            previous.line = line;
+            previous
+                .bar
+                .set_message(repeated_message(&previous.line, previous.count));
+            return Ok(());
+        }
+
+        self.flush_repeated(&mut repeated)?;
+        let bar = self.multi.add(ProgressBar::new_spinner());
+        bar.set_style(ProgressStyle::with_template("{msg}").expect("static progress template"));
+        bar.set_message(line.clone());
+        *repeated = Some(RepeatedLog {
+            key,
+            line,
+            count: 1,
+            bar,
+        });
+        Ok(())
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        let mut repeated = self
+            .repeated
+            .lock()
+            .expect("interactive logger mutex poisoned");
+        self.flush_repeated(&mut repeated)
+    }
+
+    fn flush_repeated(&self, repeated: &mut Option<RepeatedLog>) -> io::Result<()> {
+        let Some(previous) = repeated.take() else {
+            return Ok(());
+        };
+        let result = self
+            .multi
+            .println(repeated_message(&previous.line, previous.count));
+        previous.bar.finish_and_clear();
+        result
+    }
+
+    fn progress(&self, tag: &str, total: usize, message: &str) -> ProgressBar {
+        let bar = self.multi.add(ProgressBar::new(total as u64));
+        bar.set_style(
+            ProgressStyle::with_template("{msg} {pos}/{len}").expect("static progress template"),
+        );
+        bar.set_message(self.progress_message(tag, message, "›", GREEN));
+        bar
+    }
+
+    fn finish_progress(&self, bar: &ProgressBar, tag: &str, summary: &str) -> io::Result<()> {
+        let line = format!(
+            "{} {}/{}",
+            self.progress_message(tag, summary, "•", MAGENTA),
+            bar.position(),
+            bar.length().unwrap_or_else(|| bar.position())
+        );
+        let result = self.multi.println(line);
+        bar.finish_and_clear();
+        result
+    }
+
+    fn progress_message(
+        &self,
+        tag: &str,
+        message: &str,
+        marker: &str,
+        marker_color: Color,
+    ) -> String {
+        let tag = tag.to_lowercase();
+        let tag_color = system_color(&tag)
+            .or_else(|| system_color(tag.split('.').next().unwrap_or("")))
+            .unwrap_or(WHITE);
+        let time = Local::now().format("%H:%M:%S").to_string();
+        format!(
+            "{} {} {} {}",
+            self.pretty
+                .paint(&self.pretty.fg(GRAY), &format!("[{time}]")),
+            self.pretty.paint(
+                &format!("1;{}", self.pretty.fg(tag_color)),
+                &format!("[{tag}]")
+            ),
+            self.pretty.paint(&self.pretty.fg(marker_color), marker),
+            message
+        )
+    }
+}
+
+fn without_timestamp(line: &str) -> &str {
+    line.find(']').map_or(line, |end| &line[end + 1..])
+}
+
+fn repeated_message(line: &str, count: usize) -> String {
+    if count > 1 {
+        format!("{line} (repeated {count} times)")
+    } else {
+        line.to_owned()
+    }
+}
+
+#[derive(Clone)]
+struct InteractiveMakeWriter {
+    output: InteractiveOutput,
+}
+
+struct InteractiveEventWriter {
+    output: InteractiveOutput,
+    level: Level,
+    target: String,
+}
+
+impl<'a> MakeWriter<'a> for InteractiveMakeWriter {
+    type Writer = InteractiveEventWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        InteractiveEventWriter {
+            output: self.output.clone(),
+            level: Level::INFO,
+            target: String::new(),
+        }
+    }
+
+    fn make_writer_for(&'a self, metadata: &Metadata<'_>) -> Self::Writer {
+        InteractiveEventWriter {
+            output: self.output.clone(),
+            level: *metadata.level(),
+            target: metadata.target().to_owned(),
+        }
+    }
+}
+
+impl Write for InteractiveEventWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let formatted = std::str::from_utf8(bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        self.output
+            .write_event(self.level, &self.target, formatted)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Displays a batch's current position on an interactive terminal. Call `inc`
+/// after each item and `finish` with a summary and ordinary log fallback.
+pub struct BatchProgress {
+    bar: Option<ProgressBar>,
+    output: Option<InteractiveOutput>,
+    tag: String,
+}
+
+impl BatchProgress {
+    fn new(output: Option<&InteractiveOutput>, tag: &str, total: usize, message: &str) -> Self {
+        Self {
+            bar: output.map(|output| output.progress(tag, total, message)),
+            output: output.cloned(),
+            tag: tag.to_owned(),
+        }
+    }
+
+    pub fn inc(&self) {
+        if let Some(bar) = &self.bar {
+            bar.inc(1);
+        }
+    }
+
+    pub fn finish(self, summary: impl fmt::Display, fallback_log: impl FnOnce(&str)) {
+        let Self { bar, output, tag } = self;
+        if let (Some(bar), Some(output)) = (bar, output) {
+            if let Err(error) = output.finish_progress(&bar, &tag, &summary.to_string()) {
+                eprintln!("[logger] Unable to finish progress output: {error}");
+            }
+        } else {
+            fallback_log(&summary.to_string());
+        }
+    }
+}
+
+/// Starts an in-place batch line when stdout is an interactive terminal.
+/// `fallback_log` preserves the usual tracing event when output is redirected.
+pub fn progress_line(tag: &str, total: usize, message: &str) -> BatchProgress {
+    BatchProgress::new(INTERACTIVE_OUTPUT.get(), tag, total, message)
+}
+
+/// Persists the last in-place entry before the application exits.
+pub fn flush() {
+    if let Some(output) = INTERACTIVE_OUTPUT.get() {
+        if let Err(error) = output.flush() {
+            eprintln!("[logger] Unable to flush terminal output: {error}");
+        }
+    }
 }
 
 /// For errors that happen before logging exists (the config is what tells us the log level).
@@ -261,4 +507,185 @@ pub fn generated_password_notice(password: &str, config_path: &str) {
     );
     eprintln!("[{time}] [config] ! Generated password: {password}");
     eprintln!("[{time}] [config] ! Use it when connecting.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use indicatif::InMemoryTerm;
+    use std::sync::Mutex;
+    use tracing_subscriber::prelude::*;
+
+    fn terminal(rows: u16, cols: u16) -> (InteractiveOutput, InMemoryTerm) {
+        let term = InMemoryTerm::new(rows, cols);
+        let multi =
+            MultiProgress::with_draw_target(ProgressDrawTarget::term_like(Box::new(term.clone())));
+        (
+            InteractiveOutput::new(
+                multi,
+                Pretty {
+                    color: true,
+                    truecolor: false,
+                },
+            ),
+            term,
+        )
+    }
+
+    fn event_line(time: &str, tag: &str, marker: &str, message: &str) -> String {
+        format!(
+            "\x1b[90m[{time}]\x1b[0m \x1b[1;94m[{tag}]\x1b[0m \x1b[33m{marker}\x1b[0m {message}\n"
+        )
+    }
+
+    fn interactive_subscriber(output: InteractiveOutput) -> impl Subscriber {
+        tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .event_format(Pretty {
+                    color: true,
+                    truecolor: false,
+                })
+                .with_writer(InteractiveMakeWriter { output }),
+        )
+    }
+
+    #[test]
+    fn repeated_wrapped_colored_message_updates_in_place() {
+        let (output, term) = terminal(12, 32);
+        let message = "a long message that wraps across multiple terminal rows";
+        output
+            .write_event(
+                Level::WARN,
+                "whimslink::resolve",
+                &event_line("12:34:56", "resolve", "!", message),
+            )
+            .unwrap();
+        output
+            .write_event(
+                Level::WARN,
+                "whimslink::resolve",
+                &event_line("12:34:57", "resolve", "!", message),
+            )
+            .unwrap();
+        output.flush().unwrap();
+
+        let screen = term.contents();
+        assert!(screen.contains("12:34:57"));
+        assert!(screen.contains("repeated"));
+        assert!(screen.contains("2 times"));
+        assert!(!screen.contains("12:34:56"));
+        let formatted = term.contents_formatted();
+        let colored = String::from_utf8_lossy(&formatted);
+        assert!(colored.contains("\x1b[33m"));
+    }
+
+    #[test]
+    fn batch_progress_updates_and_persists_its_summary() {
+        let (output, term) = terminal(10, 48);
+        let subscriber = interactive_subscriber(output.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            let progress = BatchProgress::new(Some(&output), "resolve", 3, "Resolving tracks");
+            assert!(term.contents().contains("0/3"));
+            progress.inc();
+            assert!(term.contents().contains("1/3"));
+            progress.inc();
+            assert!(term.contents().contains("2/3"));
+            progress.finish("Resolved 2 tracks.", |_| panic!("unexpected fallback log"));
+        });
+        output.flush().unwrap();
+
+        assert!(term.contents().contains("Resolved 2 tracks."));
+        assert!(!term.contents().contains("Resolving tracks"));
+    }
+
+    #[test]
+    fn warning_during_progress_is_visible_and_progress_resumes() {
+        let (output, term) = terminal(12, 48);
+        let progress = BatchProgress::new(Some(&output), "resolve", 4, "Resolving tracks");
+        progress.inc();
+        output
+            .write_event(
+                Level::WARN,
+                "whimslink::resolve",
+                &event_line(
+                    "12:34:57",
+                    "resolve",
+                    "!",
+                    "One track could not be resolved.",
+                ),
+            )
+            .unwrap();
+        progress.inc();
+        output.flush().unwrap();
+
+        let screen = term.contents();
+        assert!(
+            screen
+                .replace('\n', "")
+                .contains("One track could not be resolved."),
+            "screen contents: {screen:?}"
+        );
+        assert!(screen.contains("Resolving tracks"));
+        assert!(screen.contains("2/4"));
+    }
+
+    #[derive(Clone)]
+    struct BufferWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl<'a> MakeWriter<'a> for BufferWriter {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl Write for BufferWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn non_tty_keeps_plain_logging_and_disables_progress_rendering() {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(Level::DEBUG)
+            .event_format(Pretty {
+                color: false,
+                truecolor: false,
+            })
+            .with_writer(BufferWriter(bytes.clone()))
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let progress = BatchProgress::new(None, "resolve", 2, "Resolving tracks");
+            progress.inc();
+            progress.finish("Resolved 1 track.", |summary| {
+                tracing::debug!(
+                    target: "whimslink::sources::spotify",
+                    tag = "resolve",
+                    "{summary}"
+                )
+            });
+            tracing::debug!(tag = "resolve", "same message");
+            tracing::debug!(tag = "resolve", "same message");
+        });
+
+        let output = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("Resolved 1 track."));
+        assert_eq!(
+            output
+                .lines()
+                .filter(|line| line.contains("same message"))
+                .count(),
+            2
+        );
+        assert!(!output.contains("\x1b["));
+    }
 }

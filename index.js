@@ -1,22 +1,51 @@
-// whimslink/index.js  (repo root, and the only file you need on the server)
+// whimslink/index.js — the only file you need on the server.
+//
+// Copy this file into an empty folder on any machine with Node.js, point your
+// server/host at it as the startup file, and run `node index.js`:
+//   1. downloads the right whimslink binary for this OS/arch from GitHub
+//      releases (SHA-256 verified) into ./bin on first run,
+//   2. runs it (config.toml and a generated password appear next to this
+//      file on first start — watch the log for the password),
+//   3. checks GitHub every WHIMSLINK_UPDATE_MINUTES (default 10) minutes,
+//      installs updates in place, and rolls back if a new version crashes
+//      immediately after updating.
+//
+// No dependencies and no package.json needed: only Node built-ins are used
+// (not even global fetch), so any reasonably modern Node works.
+//
+// Useful environment variables:
+//   PORT / HOST                 honoured automatically (generic hosts inject
+//                               these); forwarded as WHIMSLINK_PORT/HOST
+//   WHIMSLINK_PORT, WHIMSLINK_PASSWORD, WHIMSLINK_HOST   passed to whimslink
+//   WHIMSLINK_AUTO_UPDATE=false   never download/update, just run ./bin
+//   WHIMSLINK_UPDATE_MINUTES=10   update check interval
+//   WHIMSLINK_REPO=owner/repo     release repo (default whims00/whimslink)
+//   GITHUB_TOKEN                  only needed if that repo is private
 "use strict";
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const http = require("http");
+const https = require("https");
 const { spawn } = require("child_process");
 
-if (typeof fetch !== "function") {
-  console.error("Node 18+ is required");
-  process.exit(1);
-}
-
 const REPO = process.env.WHIMSLINK_REPO || "whims00/whimslink";
-const CHECK_MS = Number(process.env.WHIMSLINK_UPDATE_MINUTES || 10) * 60 * 1000;
+const API_BASE = (process.env.WHIMSLINK_API_BASE || "https://api.github.com").replace(/\/+$/, "");
+const checkMinutes = Number(process.env.WHIMSLINK_UPDATE_MINUTES || 10);
+const CHECK_MS = Math.max(1000, (checkMinutes > 0 ? checkMinutes : 10) * 60 * 1000);
 const AUTO_UPDATE = process.env.WHIMSLINK_AUTO_UPDATE !== "false";
 const TOKEN = process.env.GITHUB_TOKEN || ""; // only needed for a private repo
 
 const WIN = process.platform === "win32";
-const ASSET = `whimslink-${process.platform}-${process.arch}${WIN ? ".exe" : ""}`;
+// Asset names published by .github/workflows/release.yml. Keep in sync.
+const PLATFORM_ASSETS = {
+  "linux-x64": "whimslink-linux-x64",
+  "linux-arm64": "whimslink-linux-arm64",
+  "win32-x64": "whimslink-win32-x64.exe",
+  "darwin-arm64": "whimslink-darwin-arm64",
+};
+const ASSET = PLATFORM_ASSETS[`${process.platform}-${process.arch}`] || null;
+
 const ROOT = __dirname;
 const BIN_DIR = path.join(ROOT, "bin");
 const BIN = path.join(BIN_DIR, WIN ? "whimslink.exe" : "whimslink");
@@ -30,29 +59,59 @@ const log = (...a) => console.log("[launcher]", ...a);
 const read = (f) => {
   try { return fs.readFileSync(f, "utf8").trim(); } catch { return ""; }
 };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function gh(url, accept) {
-  const headers = { "User-Agent": "whimslink-launcher", Accept: accept };
-  if (TOKEN) headers.Authorization = `Bearer ${TOKEN}`;
-  const res = await fetch(url, { headers });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText} (${url})`);
-  return res;
+// ---- HTTP (built-ins only, follows redirects) ----
+function get(url, accept, redirectsLeft = 10) {
+  return new Promise((resolve, reject) => {
+    const lib = url.startsWith("http:") ? http : https;
+    const headers = { "User-Agent": "whimslink-launcher", Accept: accept };
+    // Only send the token to the GitHub API; asset redirects go to a CDN
+    // that would reject (or leak) an Authorization header.
+    let apiHost = "";
+    try { apiHost = new URL(API_BASE).host; } catch { /* ignore */ }
+    try {
+      if (TOKEN && new URL(url).host === apiHost) headers.Authorization = `Bearer ${TOKEN}`;
+    } catch { /* ignore */ }
+    const req = lib.get(url, { headers }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirectsLeft > 0) {
+        res.resume();
+        const next = new URL(res.headers.location, url).toString();
+        resolve(get(next, accept, redirectsLeft - 1));
+        return;
+      }
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          reject(new Error(`${res.statusCode} ${res.statusMessage} (${url})`));
+        } else {
+          resolve(Buffer.concat(chunks));
+        }
+      });
+      res.on("error", reject);
+    });
+    req.setTimeout(60000, () => req.destroy(new Error(`timeout fetching ${url}`)));
+    req.on("error", reject);
+  });
 }
 
 async function latestRelease() {
-  const res = await gh(
-    `https://api.github.com/repos/${REPO}/releases/latest`,
-    "application/vnd.github+json"
-  );
-  return res.json();
+  const buf = await get(`${API_BASE}/repos/${REPO}/releases/latest`, "application/vnd.github+json");
+  return JSON.parse(buf.toString("utf8"));
 }
 
 async function getAsset(release, name) {
-  const asset = release.assets.find((a) => a.name === name);
+  const asset = (release.assets || []).find((a) => a.name === name);
   if (!asset) throw new Error(`release ${release.tag_name} has no asset "${name}"`);
+  // With a token (private repo) the API asset URL is required; for a public
+  // repo the direct browser URL is a plain redirect to the file.
   const url = TOKEN ? asset.url : asset.browser_download_url;
-  const res = await gh(url, "application/octet-stream");
-  return Buffer.from(await res.arrayBuffer());
+  return get(url, "application/octet-stream");
+}
+
+function makeExecutable(file) {
+  if (!WIN) { try { fs.chmodSync(file, 0o755); } catch { /* best effort */ } }
 }
 
 async function download(release) {
@@ -60,19 +119,34 @@ async function download(release) {
     getAsset(release, ASSET),
     getAsset(release, "SHA256SUMS"),
   ]);
-  const line = sums.toString("utf8").split("\n").find((l) => l.trim().endsWith(ASSET));
+  if (!bin.length) throw new Error(`downloaded ${ASSET} is empty, refusing to install`);
+  const line = sums.toString("utf8").split("\n").find((l) => {
+    const name = (l.trim().split(/\s+/).pop() || "").replace(/^\*/, "");
+    return name === ASSET;
+  });
   if (!line) throw new Error(`no checksum listed for ${ASSET}`);
   const expected = line.trim().split(/\s+/)[0].toLowerCase();
   const actual = crypto.createHash("sha256").update(bin).digest("hex");
   if (expected !== actual) throw new Error("checksum mismatch, refusing to install");
   fs.mkdirSync(BIN_DIR, { recursive: true });
-  fs.writeFileSync(BIN_NEW, bin, { mode: 0o755 });
+  fs.writeFileSync(BIN_NEW, bin);
+  makeExecutable(BIN_NEW);
+}
+
+// ---- installing / rolling back ----
+// Move src onto dst, replacing dst if it already exists (Windows rename
+// refuses to overwrite, and a stale .old is never the running binary here).
+function replaceFile(src, dst) {
+  try { fs.unlinkSync(dst); } catch { /* dst may not exist */ }
+  fs.renameSync(src, dst);
 }
 
 function swapIn(tag) {
+  fs.mkdirSync(BIN_DIR, { recursive: true });
   fs.writeFileSync(PREV_FILE, read(VERSION_FILE));
-  if (fs.existsSync(BIN)) fs.renameSync(BIN, BIN_OLD);
-  fs.renameSync(BIN_NEW, BIN);
+  if (fs.existsSync(BIN)) replaceFile(BIN, BIN_OLD);
+  replaceFile(BIN_NEW, BIN);
+  makeExecutable(BIN);
   fs.writeFileSync(VERSION_FILE, tag);
 }
 
@@ -80,7 +154,7 @@ function rollback() {
   const bad = read(VERSION_FILE);
   log(`${bad} crashed right after updating, rolling back`);
   fs.writeFileSync(BAD_FILE, bad);
-  fs.renameSync(BIN_OLD, BIN);
+  if (fs.existsSync(BIN_OLD)) replaceFile(BIN_OLD, BIN);
   fs.writeFileSync(VERSION_FILE, read(PREV_FILE));
 }
 
@@ -92,30 +166,61 @@ let updating = false;
 let freshlyUpdated = false;
 let restartDelay = 1000;
 
+// Generic Node hosts inject PORT/HOST; whimslink reads WHIMSLINK_PORT/HOST.
+function childEnv() {
+  const env = { ...process.env };
+  if (!env.WHIMSLINK_PORT && env.PORT) env.WHIMSLINK_PORT = env.PORT;
+  if (!env.WHIMSLINK_HOST && env.HOST) env.WHIMSLINK_HOST = env.HOST;
+  return env;
+}
+
 function start() {
+  if (!fs.existsSync(BIN)) {
+    log(`no binary at ${BIN} to start, exiting so the host restarts the launcher`);
+    process.exit(1);
+  }
+  makeExecutable(BIN);
   log("starting version", read(VERSION_FILE) || "unknown");
-  child = spawn(BIN, [], { cwd: ROOT, stdio: "inherit" });
-  startedAt = Date.now();
-  child.on("error", (e) => log("spawn error:", e.message));
-  child.on("exit", (code, sig) => {
+  let done = false;
+  const onDone = (code, sig) => {
+    // A failed spawn emits "error" and may or may not also emit "exit";
+    // handle whichever arrives first, exactly once.
+    if (done) return;
+    done = true;
     child = null;
     if (stopping || updating) return;
     const lived = Date.now() - startedAt;
-    log(`exited (${code ?? sig}) after ${Math.round(lived / 1000)}s`);
+    log(`exited (${code !== null && code !== undefined ? code : sig}) after ${Math.round(lived / 1000)}s`);
     if (freshlyUpdated && lived < 20000 && fs.existsSync(BIN_OLD)) rollback();
     freshlyUpdated = false;
+    if (!fs.existsSync(BIN)) {
+      log("binary is gone, exiting so the host restarts the launcher (which reinstalls)");
+      process.exit(1);
+    }
     restartDelay = lived > 60000 ? 1000 : Math.min(restartDelay * 2, 30000);
     setTimeout(() => { if (!stopping && !child) start(); }, restartDelay);
-  });
+  };
+  child = spawn(BIN, process.argv.slice(2), { cwd: ROOT, stdio: "inherit", env: childEnv() });
+  startedAt = Date.now();
+  child.on("error", (e) => { log("spawn error:", e.message); onDone(null, e.message); });
+  child.on("exit", (code, sig) => onDone(code, sig));
 }
 
 function stopChild() {
   return new Promise((resolve) => {
     if (!child) return resolve();
     const c = child;
-    const t = setTimeout(() => c.kill("SIGKILL"), 10000);
-    c.once("exit", () => { clearTimeout(t); resolve(); });
-    c.kill("SIGTERM");
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => { try { c.kill("SIGKILL"); } catch { /* already gone */ } }, 10000);
+    c.once("exit", finish);
+    c.once("close", finish);
+    try { c.kill("SIGTERM"); } catch { finish(); }
   });
 }
 
@@ -125,8 +230,15 @@ async function checkForUpdate(initial) {
   if (busy) return;
   busy = true;
   try {
+    if (!ASSET) {
+      throw new Error(
+        `no whimslink binary is published for ${process.platform}-${process.arch} ` +
+        `(supported: ${Object.values(PLATFORM_ASSETS).join(", ")})`
+      );
+    }
     const rel = await latestRelease();
     const tag = rel.tag_name;
+    if (!tag) throw new Error("latest release has no tag");
     if (tag === read(VERSION_FILE) || tag === read(BAD_FILE)) return;
     log("new version", tag, "found, downloading");
     await download(rel);
@@ -136,27 +248,26 @@ async function checkForUpdate(initial) {
     }
     swapIn(tag);
     freshlyUpdated = true;
+    log("installed", tag);
     if (!initial) {
       updating = false;
       start();
     }
   } catch (e) {
     log("update failed:", e.message);
+    try { fs.unlinkSync(BIN_NEW); } catch { /* nothing downloaded */ }
     if (updating) {
       updating = false;
       if (!child && !stopping) start();
-    }
-    if (initial && !fs.existsSync(BIN)) {
-      log("nothing installed and download failed, exiting");
-      process.exit(1);
     }
   } finally {
     busy = false;
   }
 }
 
-for (const sig of ["SIGINT", "SIGTERM"]) {
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   process.on(sig, async () => {
+    if (stopping) return;
     stopping = true;
     await stopChild();
     process.exit(0);
@@ -164,7 +275,30 @@ for (const sig of ["SIGINT", "SIGTERM"]) {
 }
 
 (async () => {
-  if (!fs.existsSync(BIN) || AUTO_UPDATE) await checkForUpdate(true);
+  if (!ASSET) {
+    log(
+      `unsupported platform ${process.platform}-${process.arch}; ` +
+      `no binary is published for it (supported: ${Object.values(PLATFORM_ASSETS).join(", ")})`
+    );
+    process.exit(1);
+  }
+  // Unless updates are disabled, fetch the latest release before starting
+  // (installing it if this is the first run). Retry a few times: hosts
+  // restart us on exit, but a brief DNS/GitHub blip shouldn't need a full
+  // host restart cycle. With WHIMSLINK_AUTO_UPDATE=false we never touch
+  // the network and just run whatever is already in ./bin.
+  if (AUTO_UPDATE) {
+    for (let attempt = 1; ; attempt++) {
+      await checkForUpdate(true);
+      if (fs.existsSync(BIN)) break;
+      if (attempt >= 5) {
+        log("nothing installed and the download keeps failing, exiting");
+        process.exit(1);
+      }
+      log(`retrying download in 5s (attempt ${attempt + 1}/5)`);
+      await sleep(5000);
+    }
+  }
   start();
   if (AUTO_UPDATE) setInterval(() => checkForUpdate(false), CHECK_MS);
 })();

@@ -16,7 +16,34 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
+
+/// Lavalink-style error body for a session id this node has no live
+/// WebSocket for (node restarted, or the client kept a pre-restart id).
+fn unknown_session(session_id: &str, guild_id: Option<&str>) -> (StatusCode, Json<Value>) {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let target = match guild_id {
+        Some(guild) => format!("player update for guild {guild}"),
+        None => "session update".to_string(),
+    };
+    warn!(
+        tag = "player",
+        "Rejecting {target} on unknown session {session_id}. The node has no live connection for it (restarted, or a stale session id): the client must use the sessionId from the latest \"ready\" op and resend voice credentials for guilds it is still connected to."
+    );
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "timestamp": timestamp,
+            "status": 404,
+            "error": "Session not found",
+            "message": format!("No live session {session_id}; reconnected clients get a new sessionId from the ready op and must resend voice credentials."),
+            "path": "/v4/sessions/"
+        })),
+    )
+}
 
 pub async fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -164,7 +191,14 @@ pub async fn update_player(
     State(state): State<Arc<AppState>>,
     Path((session_id, guild_id)): Path<(String, String)>,
     Json(body): Json<Value>,
-) -> Json<Value> {
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    // A session this node has never seen (or that already disconnected):
+    // accepting the update would create an orphan player whose events go
+    // nowhere and that has no voice credentials, failing far away from the
+    // actual mistake. Lavalink answers 404 here too.
+    if !state.sessions.contains(&session_id) {
+        return Err(unknown_session(&session_id, Some(&guild_id)));
+    }
     let mut parts: Vec<String> = Vec::new();
 
     let decoded = match body.pointer("/track/encoded") {
@@ -328,7 +362,7 @@ pub async fn update_player(
         }
     }
 
-    Json(player.to_json())
+    Ok(Json(player.to_json()))
 }
 
 fn is_resolved_audio(track: &Track) -> bool {
@@ -367,16 +401,20 @@ pub struct SessionUpdate {
 /// Shoukaku sends this right after "ready" to configure session resuming.
 /// We only echo the settings back for now, real resuming comes later.
 pub async fn update_session(
+    State(state): State<Arc<AppState>>,
     Path(session_id): Path<String>,
     Json(body): Json<SessionUpdate>,
-) -> Json<Value> {
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if !state.sessions.contains(&session_id) {
+        return Err(unknown_session(&session_id, None));
+    }
     let resuming = body.resuming.unwrap_or(false);
     let timeout = body.timeout.unwrap_or(60);
     info!(
         tag = "ws",
         "Session {session_id} configured: resuming {resuming}, timeout {timeout}s."
     );
-    Json(json!({ "resuming": resuming, "timeout": timeout }))
+    Ok(Json(json!({ "resuming": resuming, "timeout": timeout })))
 }
 
 fn flag(map: &HashMap<String, String>, name: &str) -> bool {

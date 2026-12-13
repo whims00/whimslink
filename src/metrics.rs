@@ -4,8 +4,10 @@ use std::{
 };
 use sysinfo::{get_current_pid, ProcessRefreshKind, System};
 
-const METRICS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
-const MEMORY_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+// 50 ms so the dashboard's fastest refresh interval gets a fresh sample (and
+// fresh memory values) on every tick instead of stale 250 ms / 1 s cached ones.
+const METRICS_REFRESH_INTERVAL: Duration = Duration::from_millis(50);
+const MEMORY_REFRESH_INTERVAL: Duration = Duration::from_millis(50);
 
 pub struct SystemMetrics {
     state: Mutex<MetricsState>,

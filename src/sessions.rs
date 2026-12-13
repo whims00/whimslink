@@ -35,6 +35,16 @@ impl Sessions {
         );
     }
 
+    /// True while a WebSocket for this session is connected. REST updates
+    /// naming a session outside this set belong to a dead connection (for
+    /// example the node restarted and the client kept the old session id).
+    pub fn contains(&self, session_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(session_id)
+    }
+
     pub fn unregister(&self, session_id: &str) {
         self.inner
             .lock()
@@ -86,10 +96,13 @@ mod tests {
         let sessions = Sessions::default();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         sessions.register("s1", "42", tx);
+        assert!(sessions.contains("s1"));
+        assert!(!sessions.contains("nope"));
         assert_eq!(sessions.user_id("s1").as_deref(), Some("42"));
         sessions.send("s1", serde_json::json!({"op": "event"}));
         assert!(rx.try_recv().is_ok());
         sessions.unregister("s1");
+        assert!(!sessions.contains("s1"));
         assert_eq!(sessions.len(), 0);
         assert!(sessions.user_id("s1").is_none());
         sessions.send("s1", serde_json::json!({"op": "event"}));

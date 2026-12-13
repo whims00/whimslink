@@ -116,6 +116,19 @@ impl Players {
             .collect()
     }
 
+    /// Clears the current track after it ended (finished or failed), matching
+    /// Lavalink: `GET player` then reports `track: null, position: 0` instead
+    /// of a finished track frozen at its final position, which polling clients
+    /// would otherwise read as "still playing" forever.
+    pub fn clear_track(&self, key: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(player) = inner.get_mut(key) {
+            player.track = None;
+            player.position_ms = 0;
+            player.updated_at = Instant::now();
+        }
+    }
+
     /// Updates the live playback state reported to the client.
     pub fn set_playback(
         &self,
@@ -211,6 +224,37 @@ mod tests {
         again.volume = 40;
         players.update(again, 1);
         assert_eq!(players.get(&key("s", "1")).unwrap().volume, 40);
+    }
+
+    #[test]
+    fn clear_track_drops_the_finished_track_and_rewinds() {
+        let players = Players::default();
+        let mut player = player("s", "1");
+        player.track = Some(crate::sources::track::Track::decode(
+            &crate::sources::track::Track {
+                identifier: "abc123".into(),
+                title: "T".into(),
+                author: "A".into(),
+                length: 180_000,
+                is_stream: false,
+                uri: None,
+                artwork_url: None,
+                isrc: None,
+                source_name: "youtube".into(),
+            }
+            .encode(),
+        )
+        .unwrap());
+        player.position_ms = 180_000;
+        players.update(player, 10);
+        players.clear_track(&key("s", "1"));
+        let cleared = players.get(&key("s", "1")).unwrap();
+        assert!(cleared.track.is_none());
+        assert_eq!(cleared.position_ms, 0);
+        let json = cleared.to_json();
+        assert!(json["track"].is_null());
+        assert_eq!(json["state"]["position"], 0);
+        assert_eq!(players.playing_len(), 0);
     }
 
     #[test]

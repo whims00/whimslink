@@ -342,6 +342,13 @@ impl Config {
             self.server.port = v
                 .parse()
                 .map_err(|_| format!("WHIMSLINK_PORT is not a valid port: {v}"))?;
+        } else if let Some(v) = env("PORT") {
+            // Generic Node/hosting platforms inject PORT and expect the app
+            // to bind it; index.js forwards it too, this covers bare runs.
+            self.server.port = v
+                .trim()
+                .parse()
+                .map_err(|_| format!("PORT is not a valid port: {v}"))?;
         }
         if let Some(v) = env("WHIMSLINK_PASSWORD") {
             self.server.password = v;

@@ -1,13 +1,14 @@
-# whimslink/.github/workflows/release.yml
 name: release
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
@@ -19,20 +20,48 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset: whimslink-win32-x64.exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: whimslink-darwin-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      # Cargo.toml is at the repo root, but look properly instead of assuming
+      # the cwd: if it is ever nested or missing, say so loudly rather than
+      # dying with a bare "could not find Cargo.toml" from cargo.
+      - name: Locate Cargo.toml
+        id: manifest
+        shell: bash
+        run: |
+          manifest="Cargo.toml"
+          if [ ! -f "$manifest" ]; then
+            manifest="$(find . -maxdepth 3 -name Cargo.toml -print -quit)"
+          fi
+          if [ -z "$manifest" ] || [ ! -f "$manifest" ]; then
+            echo "::error::Cargo.toml not found anywhere in the checkout. Contents:"
+            ls -la
+            git ls-files
+            exit 1
+          fi
+          dir="$(dirname "$manifest")"
+          echo "Crate manifest: $manifest"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo build --release --target ${{ matrix.target }}
-      - shell: bash
+      - name: Build
+        shell: bash
+        run: cargo build --release --target ${{ matrix.target }} --manifest-path ${{ steps.manifest.outputs.dir }}/Cargo.toml
+      - name: Stage asset
+        shell: bash
         run: |
           ext=""
           [[ "${{ matrix.target }}" == *windows* ]] && ext=".exe"
-          cp target/${{ matrix.target }}/release/whimslink$ext ${{ matrix.asset }}
+          src="${{ steps.manifest.outputs.dir }}/target/${{ matrix.target }}/release/whimslink$ext"
+          test -f "$src"
+          cp "$src" "${{ matrix.asset }}"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
@@ -41,13 +70,18 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
-      - run: cd dist && sha256sum * > SHA256SUMS
+      - name: Bundle launcher and checksums
+        shell: bash
+        run: |
+          cp index.js dist/index.js
+          cd dist && sha256sum whimslink-* index.js > SHA256SUMS && cat SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: build-${{ github.run_number }}
+          tag_name: build-${{ github.run_number }}-${{ github.run_attempt }}
           make_latest: true
           files: dist/*

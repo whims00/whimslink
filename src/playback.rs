@@ -218,7 +218,7 @@ async fn run_guild(
                             let Some(voice) = voice.clone() else {
                                 warn!(
                                     tag = "player",
-                                    "Cannot play in guild {guild_id}: no voice credentials yet."
+                                    "Cannot play in guild {guild_id}: no voice credentials yet. The client must send voice {{token, sessionId, endpoint}} (on VOICE_SERVER_UPDATE, and again after reconnecting with a new session if the bot never left the channel)."
                                 );
                                 continue;
                             };
@@ -268,6 +268,12 @@ async fn run_guild(
                     .is_some_and(|current| current.generation == generation)
                 {
                     current = None;
+                    // Report no track (position 0) from here on, like Lavalink,
+                    // so clients polling player state can advance their queue
+                    // instead of seeing the finished track forever. The
+                    // generation check keeps a fast next-track update safe:
+                    // a replacement bumps the generation first.
+                    context.players.clear_track(&key);
                 }
             }
             GuildCommand::Shutdown => {
@@ -462,6 +468,8 @@ impl TrackTask {
                 _ = sponsor_tick.tick() => {
                     if let Err(error) = self.sponsorblock_tick().await {
                         self.fail(error);
+                        self.finish_pipeline().await;
+                        self.notify_ended();
                         break;
                     }
                 }
@@ -478,6 +486,8 @@ impl TrackTask {
                                 self.sync_shared();
                                 if let Err(error) = self.restart_at(self.position()).await {
                                     self.fail(error);
+                                    self.finish_pipeline().await;
+                                    self.notify_ended();
                                     break;
                                 }
                             }
@@ -485,6 +495,8 @@ impl TrackTask {
                         TrackCommand::Seek(position) => {
                             if let Err(error) = self.restart_at(position).await {
                                 self.fail(error);
+                                self.finish_pipeline().await;
+                                self.notify_ended();
                                 break;
                             }
                         }

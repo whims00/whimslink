@@ -28,6 +28,10 @@ chacha20poly1305 = "0.10"
 sha2 = "0.10"
 regex = "1"
 davey = "0.2"
+indicatif = "0.17.11"
+
+[dev-dependencies]
+indicatif = { version = "0.17.11", features = ["in_memory"] }
 
 [profile.release]
 opt-level = 3
