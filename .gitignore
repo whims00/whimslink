@@ -1,0 +1,7 @@
+# whimslink/.gitignore
+/target
+/bin
+config.toml
+whimslink.toml
+whimslink.log
+whimslink-cache.json

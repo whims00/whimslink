@@ -1,0 +1,1367 @@
+// whimslink/src/playback.rs
+//
+// Playback has two small actors per guild:
+//
+// * the guild actor reconciles Lavalink player updates (which are full state
+//   snapshots) and starts/stops tracks;
+// * the track actor owns ffmpeg, paces Opus frames in real time, and sends
+//   them to the Discord voice actor.
+//
+// ffmpeg produces Ogg/Opus on stdout. A small reader thread turns that stream
+// into packets; the bounded channel gives us natural backpressure when paused.
+// YouTube URLs are resolved with yt-dlp. Other URLs, including local files,
+// are passed straight to ffmpeg.
+
+use crate::sources::common::StreamSpec;
+use crate::{
+    config::AudioConfig,
+    players::{self, Players},
+    sessions::Sessions,
+    sources::{track::Track, youtube::YoutubeSource},
+    voice::{VoiceCredentials, VoiceHandle, VoiceManager},
+};
+use serde_json::json;
+use std::{
+    collections::HashMap,
+    process::Stdio,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::{Child, Command},
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
+use tracing::{info, warn};
+
+#[derive(Clone)]
+pub struct PlaybackContext {
+    pub youtube: YoutubeSource,
+    pub sessions: Sessions,
+    pub voice: VoiceManager,
+    pub players: Arc<Players>,
+    pub audio: AudioConfig,
+    pub sponsorblock: crate::sponsorblock::SponsorBlock,
+    pub sources: crate::sources::ExtraSources,
+}
+
+#[derive(Clone)]
+pub struct PlaybackRequest {
+    pub track: Option<Track>,
+    /// Only set when the client explicitly asked to seek. Updates that leave
+    /// it out (pause, volume, shuffle, loop...) must not move the playhead.
+    pub position_ms: Option<u64>,
+    /// Lavalink volume, where 100 is unchanged and 1000 is 10x.
+    pub volume: u64,
+    pub paused: bool,
+    pub voice: Option<VoiceCredentials>,
+}
+
+#[derive(Clone, Default)]
+pub struct PlaybackManager {
+    inner: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<GuildCommand>>>>,
+}
+
+impl PlaybackManager {
+    pub fn update(
+        &self,
+        session_id: &str,
+        guild_id: &str,
+        context: PlaybackContext,
+        request: PlaybackRequest,
+    ) {
+        if !context.audio.enabled {
+            return;
+        }
+        let key = players::key(session_id, guild_id);
+        let command = GuildCommand::Reconcile(Box::new(request));
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sender) = inner.get(&key) {
+            if sender.send(command.clone()).is_ok() {
+                return;
+            }
+            inner.remove(&key);
+        }
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(run_guild(
+            session_id.to_string(),
+            guild_id.to_string(),
+            context,
+            tx.clone(),
+            rx,
+        ));
+        let _ = tx.send(command);
+        inner.insert(key, tx);
+    }
+
+    pub fn shutdown(&self, session_id: &str, guild_id: &str) {
+        let key = players::key(session_id, guild_id);
+        if let Some(sender) = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key)
+        {
+            let _ = sender.send(GuildCommand::Shutdown);
+        }
+    }
+
+    pub fn remove_session(&self, session_id: &str) -> usize {
+        let prefix = format!("{session_id}:");
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let before = inner.len();
+        inner.retain(|key, sender| {
+            if key.starts_with(&prefix) {
+                let _ = sender.send(GuildCommand::Shutdown);
+                false
+            } else {
+                true
+            }
+        });
+        before - inner.len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+#[derive(Clone)]
+enum GuildCommand {
+    Reconcile(Box<PlaybackRequest>),
+    TrackEnded(u64),
+    Shutdown,
+}
+
+struct CurrentTrack {
+    generation: u64,
+    encoded: String,
+    tx: mpsc::UnboundedSender<TrackCommand>,
+    shared: Arc<SharedState>,
+}
+
+struct SharedState {
+    position_ms: AtomicU64,
+    volume: AtomicU64,
+    paused: AtomicBool,
+}
+
+impl SharedState {
+    fn new(position_ms: u64, volume: u64, paused: bool) -> Self {
+        Self {
+            position_ms: AtomicU64::new(position_ms),
+            volume: AtomicU64::new(volume),
+            paused: AtomicBool::new(paused),
+        }
+    }
+
+    fn position(&self) -> u64 {
+        self.position_ms.load(Ordering::Relaxed)
+    }
+}
+
+async fn run_guild(
+    session_id: String,
+    guild_id: String,
+    context: PlaybackContext,
+    tx: mpsc::UnboundedSender<GuildCommand>,
+    mut rx: mpsc::UnboundedReceiver<GuildCommand>,
+) {
+    let key = players::key(&session_id, &guild_id);
+    let mut current: Option<CurrentTrack> = None;
+    let mut voice: Option<VoiceHandle> = None;
+    let mut next_generation = 1u64;
+
+    while let Some(command) = rx.recv().await {
+        match command {
+            GuildCommand::Reconcile(request) => {
+                if let Some(credentials) = request.voice {
+                    voice = Some(context.voice.ensure(credentials, &context.sessions));
+                }
+
+                match request.track {
+                    None => {
+                        stop_current(&mut current, "stopped").await;
+                    }
+                    Some(track) => {
+                        let encoded = track.encode();
+                        let replace = current
+                            .as_ref()
+                            .is_some_and(|current| current.encoded != encoded);
+                        if replace {
+                            stop_current(&mut current, "replaced").await;
+                        }
+
+                        if let Some(active) = current.as_ref() {
+                            let was_paused = active.shared.paused.load(Ordering::Relaxed);
+                            if was_paused != request.paused {
+                                let _ = active.tx.send(TrackCommand::SetPaused(request.paused));
+                            }
+                            let old_volume = active.shared.volume.load(Ordering::Relaxed);
+                            if old_volume != request.volume {
+                                let _ = active.tx.send(TrackCommand::SetVolume(request.volume));
+                            }
+                            let position = active.shared.position();
+                            // Shoukaku includes its last known position in every
+                            // update. Only a meaningful difference is a seek.
+                            if let Some(target) = request.position_ms {
+                                if target.abs_diff(position) > 2_500 {
+                                    let _ = active.tx.send(TrackCommand::Seek(target));
+                                }
+                            }
+                        } else {
+                            let Some(voice) = voice.clone() else {
+                                warn!(
+                                    tag = "player",
+                                    "Cannot play in guild {guild_id}: no voice credentials yet."
+                                );
+                                continue;
+                            };
+                            let generation = next_generation;
+                            next_generation += 1;
+                            let (track_cmd_tx, track_rx) = mpsc::unbounded_channel();
+                            let start_ms = request.position_ms.unwrap_or(0);
+                            let shared = Arc::new(SharedState::new(
+                                start_ms,
+                                request.volume,
+                                request.paused,
+                            ));
+                            let task = TrackTask {
+                                generation,
+                                session_id: session_id.clone(),
+                                guild_id: guild_id.clone(),
+                                key: key.clone(),
+                                context: context.clone(),
+                                guild_tx: tx.clone(),
+                                rx: track_rx,
+                                track: track.clone(),
+                                voice,
+                                shared: shared.clone(),
+                                base_ms: start_ms,
+                                started_at: Instant::now(),
+                                paused: request.paused,
+                                paused_position: start_ms,
+                                volume: request.volume,
+                                pipeline: None,
+                                next_deadline: Instant::now(),
+                                ended: false,
+                            };
+                            tokio::spawn(run_track(task));
+                            current = Some(CurrentTrack {
+                                generation,
+                                encoded,
+                                tx: track_cmd_tx,
+                                shared,
+                            });
+                        }
+                    }
+                }
+            }
+            GuildCommand::TrackEnded(generation) => {
+                if current
+                    .as_ref()
+                    .is_some_and(|current| current.generation == generation)
+                {
+                    current = None;
+                }
+            }
+            GuildCommand::Shutdown => {
+                stop_current(&mut current, "cleanup").await;
+                break;
+            }
+        }
+    }
+}
+
+async fn stop_current(current: &mut Option<CurrentTrack>, reason: &'static str) {
+    let Some(active) = current.take() else {
+        return;
+    };
+    let (ack_tx, ack_rx) = oneshot::channel();
+    if active
+        .tx
+        .send(TrackCommand::Stop {
+            reason,
+            ack: Some(ack_tx),
+        })
+        .is_ok()
+    {
+        let _ = timeout(Duration::from_secs(2), ack_rx).await;
+    }
+}
+
+enum TrackCommand {
+    SetPaused(bool),
+    SetVolume(u64),
+    Seek(u64),
+    Stop {
+        reason: &'static str,
+        ack: Option<oneshot::Sender<()>>,
+    },
+}
+
+struct TrackTask {
+    generation: u64,
+    session_id: String,
+    guild_id: String,
+    key: String,
+    context: PlaybackContext,
+    guild_tx: mpsc::UnboundedSender<GuildCommand>,
+    rx: mpsc::UnboundedReceiver<TrackCommand>,
+    track: Track,
+    voice: VoiceHandle,
+    shared: Arc<SharedState>,
+    base_ms: u64,
+    started_at: Instant,
+    paused: bool,
+    paused_position: u64,
+    volume: u64,
+    pipeline: Option<Pipeline>,
+    next_deadline: Instant,
+    ended: bool,
+}
+
+async fn run_track(mut task: TrackTask) {
+    match task.start().await {
+        Ok(()) => task.play_loop().await,
+        Err(error) => {
+            // A stop requested while ffmpeg/yt-dlp was starting wins over the
+            // error; the track was intentionally abandoned.
+            if task.stop_requested() {
+                task.finish_pipeline().await;
+                return;
+            }
+            warn!(
+                tag = "player",
+                "Could not play \"{}\" in guild {}: {error}.", task.track.title, task.guild_id
+            );
+            task.emit_exception(&error);
+            task.emit_end("loadFailed");
+            task.finish_pipeline().await;
+            task.notify_ended();
+        }
+    }
+}
+
+impl TrackTask {
+    async fn start(&mut self) -> Result<(), String> {
+        let (resolved, stream) = self.prepare_source().await?;
+
+        self.voice.wait_ready(Duration::from_secs(20)).await?;
+        // Wait for the first real Opus packet before announcing TrackStart.
+        // This catches bad URLs and missing codecs instead of silently playing.
+        let pipeline = start_pipeline(
+            &resolved,
+            self.base_ms,
+            self.volume,
+            &self.context.audio,
+            stream.as_ref(),
+        )
+        .await?;
+
+        self.pipeline = Some(pipeline);
+        self.started_at = Instant::now();
+        self.next_deadline = Instant::now();
+        self.sync_shared();
+        self.context
+            .sponsorblock
+            .state(&self.key)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_for_track();
+        self.context.sessions.send(
+            &self.session_id,
+            json!({
+                "op": "event",
+                "type": "TrackStartEvent",
+                "guildId": self.guild_id,
+                "track": self.track.to_json(),
+            }),
+        );
+        info!(
+            tag = "player",
+            "Playing \"{}\" in guild {}.", self.track.title, self.guild_id
+        );
+        self.emit_update();
+        Ok(())
+    }
+
+    async fn sponsorblock_tick(&mut self) -> Result<(), String> {
+        if self.paused
+            || self.pipeline.is_none()
+            || !matches!(self.track.source_name.as_str(), "youtube" | "ytmusic")
+        {
+            return Ok(());
+        }
+        let state = self.context.sponsorblock.state(&self.key);
+        let position = self.position() as i64;
+        let video_id = self.track.identifier.clone();
+        let mut fetch = None;
+        let due = {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.enabled {
+                return Ok(());
+            }
+            if guard.fetch_due(&video_id) {
+                let key = guard.wanted_key(&video_id);
+                guard.fetch_key = Some(key.clone());
+                fetch = Some((
+                    guard.epoch,
+                    key,
+                    guard.categories.clone(),
+                    guard.action_types.clone(),
+                ));
+            }
+            let due = guard.due(position);
+            if let Some(segment) = &due {
+                guard.last_skipped_uuid = Some(segment.uuid.clone());
+            }
+            due
+        };
+
+        if let Some((epoch, key, categories, action_types)) = fetch {
+            let api = self.context.sponsorblock.api().to_string();
+            let state = state.clone();
+            tokio::spawn(async move {
+                let segments = crate::sponsorblock::fetch_segments(
+                    &api,
+                    &video_id,
+                    &categories,
+                    &action_types,
+                )
+                .await;
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.epoch != epoch || guard.fetch_key.as_deref() != Some(key.as_str()) {
+                    return;
+                }
+                guard.segments = segments;
+            });
+        }
+
+        if let Some(segment) = due {
+            self.restart_at(segment.end.max(0) as u64).await?;
+        }
+        Ok(())
+    }
+
+    async fn play_loop(&mut self) {
+        let mut updates = tokio::time::interval(Duration::from_secs(1));
+        updates.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        updates.tick().await;
+        let mut sponsor_tick = tokio::time::interval(Duration::from_millis(250));
+        sponsor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        sponsor_tick.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = sponsor_tick.tick() => {
+                    if let Err(error) = self.sponsorblock_tick().await {
+                        self.fail(error);
+                        break;
+                    }
+                }
+                command = self.rx.recv() => {
+                    let Some(command) = command else {
+                        self.stop("cleanup", None).await;
+                        break;
+                    };
+                    match command {
+                        TrackCommand::SetPaused(paused) => self.set_paused(paused),
+                        TrackCommand::SetVolume(volume) => {
+                            if volume != self.volume {
+                                self.volume = volume;
+                                self.sync_shared();
+                                if let Err(error) = self.restart_at(self.position()).await {
+                                    self.fail(error);
+                                    break;
+                                }
+                            }
+                        }
+                        TrackCommand::Seek(position) => {
+                            if let Err(error) = self.restart_at(position).await {
+                                self.fail(error);
+                                break;
+                            }
+                        }
+                        TrackCommand::Stop { reason, ack } => {
+                            self.stop(reason, ack).await;
+                            break;
+                        }
+                    }
+                }
+                event = async {
+                    match self.pipeline.as_mut() {
+                        Some(pipeline) if !self.paused => pipeline.events.recv().await,
+                        _ => std::future::pending().await,
+                    }
+                } => {
+                    match event {
+                        Some(AudioEvent::Frame(frame)) => self.send_frame(frame).await,
+                        Some(AudioEvent::End(error)) => {
+                            let detail = self
+                                .pipeline
+                                .as_ref()
+                                .and_then(|p| p.failure_detail(error))
+                                .unwrap_or_default();
+                            let has_child = self.pipeline.as_ref().is_some_and(|p| p.child.is_some());
+                            let status = self.pipeline_status().await;
+                            // No failure text and a clean exit (or no ffmpeg at all
+                            // for Opus passthrough) means the track simply ended.
+                            if detail.is_empty() && (status == Some(0) || !has_child) {
+                                info!(
+                                    tag = "player",
+                                    "Finished \"{}\" in guild {}.",
+                                    self.track.title,
+                                    self.guild_id
+                                );
+                                self.voice.send_silence();
+                                self.emit_end("finished");
+                            } else {
+                                let message = if detail.is_empty() {
+                                    format!("ffmpeg exited with status {status:?}")
+                                } else {
+                                    detail
+                                };
+                                self.emit_exception(&message);
+                                self.emit_end("loadFailed");
+                            }
+                            self.finish_pipeline().await;
+                            self.notify_ended();
+                            break;
+                        }
+                        None => {
+                            self.voice.send_silence();
+                            self.emit_end("finished");
+                            self.finish_pipeline().await;
+                            self.notify_ended();
+                            break;
+                        }
+                    }
+                }
+                _ = updates.tick() => self.emit_update(),
+            }
+        }
+    }
+
+    async fn send_frame(&mut self, frame: Vec<u8>) {
+        let duration = crate::voice::opus_duration_ms(&frame);
+        let now = Instant::now();
+        if self.next_deadline > now {
+            tokio::time::sleep_until(self.next_deadline.into()).await;
+        } else if now.duration_since(self.next_deadline) > Duration::from_millis(250) {
+            self.next_deadline = now;
+        }
+        self.voice.send_opus(frame);
+        self.next_deadline += Duration::from_secs_f32(duration.max(1.0) / 1000.0);
+        self.sync_shared();
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        if self.paused == paused {
+            return;
+        }
+        if paused {
+            self.paused_position = self.position();
+            self.paused = true;
+            self.voice.send_silence();
+        } else {
+            self.base_ms = self.paused_position;
+            self.started_at = Instant::now();
+            self.next_deadline = Instant::now();
+            self.paused = false;
+        }
+        self.sync_shared();
+        self.emit_update();
+    }
+
+    fn position(&self) -> u64 {
+        if self.paused {
+            return self.paused_position;
+        }
+        let position = self.base_ms + self.started_at.elapsed().as_millis() as u64;
+        if self.track.length > 0 && self.track.length != crate::sources::track::STREAM_LENGTH {
+            position.min(self.track.length as u64)
+        } else {
+            position
+        }
+    }
+
+    fn sync_shared(&self) {
+        self.shared
+            .position_ms
+            .store(self.position(), Ordering::Relaxed);
+        self.shared.volume.store(self.volume, Ordering::Relaxed);
+        self.shared.paused.store(self.paused, Ordering::Relaxed);
+        self.context.players.set_playback(
+            &self.key,
+            self.position(),
+            self.voice.status().ready,
+            self.paused,
+            self.volume,
+        );
+    }
+
+    fn emit_update(&self) {
+        self.sync_shared();
+        let status = self.voice.status();
+        self.context.sessions.send(
+            &self.session_id,
+            json!({
+                "op": "playerUpdate",
+                "guildId": self.guild_id,
+                "state": {
+                    "connected": status.ready,
+                    "position": self.position(),
+                    "time": now_ms(),
+                    "ping": status.ping,
+                }
+            }),
+        );
+    }
+
+    fn emit_end(&self, reason: &'static str) {
+        if self.ended {
+            return;
+        }
+        self.context.sessions.send(
+            &self.session_id,
+            json!({
+                "op": "event",
+                "type": "TrackEndEvent",
+                "guildId": self.guild_id,
+                "track": self.track.to_json(),
+                "reason": reason,
+            }),
+        );
+    }
+
+    fn emit_exception(&self, message: &str) {
+        self.context.sessions.send(
+            &self.session_id,
+            json!({
+                "op": "event",
+                "type": "TrackExceptionEvent",
+                "guildId": self.guild_id,
+                "track": self.track.to_json(),
+                "exception": {
+                    "message": message,
+                    "severity": "common",
+                    "cause": message,
+                }
+            }),
+        );
+    }
+
+    fn fail(&mut self, error: String) {
+        warn!(
+            tag = "player",
+            "Playback failed in guild {}: {error}.", self.guild_id
+        );
+        self.emit_exception(&error);
+        self.emit_end("loadFailed");
+    }
+
+    async fn stop(&mut self, reason: &'static str, ack: Option<oneshot::Sender<()>>) {
+        self.ended = false;
+        self.voice.send_silence();
+        self.emit_end(reason);
+        self.ended = true;
+        self.finish_pipeline().await;
+        if let Some(ack) = ack {
+            let _ = ack.send(());
+        }
+    }
+
+    async fn prepare_source(&self) -> Result<(Track, Option<StreamSpec>), String> {
+        if needs_audio_resolution(&self.track) {
+            let resolved = self
+                .context
+                .youtube
+                .resolve_spotify_track(&self.track)
+                .await?;
+            return Ok(((*resolved).clone(), None));
+        }
+        match self.context.sources.stream(&self.track).await {
+            Some(Ok(spec)) => Ok((self.track.clone(), Some(spec))),
+            Some(Err(error)) if self.track.source_name == "audiomack" => {
+                warn!(
+                    tag = "player",
+                    "Audiomack gave no stream ({error}). Looking for the song on YouTube."
+                );
+                let resolved = self
+                    .context
+                    .youtube
+                    .resolve_spotify_track(&self.track)
+                    .await?;
+                Ok(((*resolved).clone(), None))
+            }
+            Some(Err(error)) => Err(error),
+            None => Ok((self.track.clone(), None)),
+        }
+    }
+
+    async fn restart_at(&mut self, position: u64) -> Result<(), String> {
+        let (resolved, stream) = self.prepare_source().await?;
+        self.finish_pipeline().await;
+        let pipeline = start_pipeline(
+            &resolved,
+            position,
+            self.volume,
+            &self.context.audio,
+            stream.as_ref(),
+        )
+        .await?;
+        self.pipeline = Some(pipeline);
+        self.base_ms = position;
+        self.paused_position = position;
+        self.started_at = Instant::now();
+        self.next_deadline = Instant::now();
+        self.sync_shared();
+        Ok(())
+    }
+
+    async fn finish_pipeline(&mut self) {
+        if let Some(mut pipeline) = self.pipeline.take() {
+            pipeline.stop().await;
+        }
+    }
+
+    async fn pipeline_status(&mut self) -> Option<i32> {
+        let pipeline = self.pipeline.as_mut()?;
+        let child = pipeline.child.as_mut()?;
+        match timeout(Duration::from_millis(750), child.wait()).await {
+            Ok(Ok(status)) => status.code(),
+            _ => None,
+        }
+    }
+
+    fn notify_ended(&self) {
+        let _ = self
+            .guild_tx
+            .send(GuildCommand::TrackEnded(self.generation));
+    }
+
+    fn stop_requested(&mut self) -> bool {
+        let mut stopped = false;
+        while let Ok(command) = self.rx.try_recv() {
+            if let TrackCommand::Stop { ack, .. } = command {
+                stopped = true;
+                if let Some(ack) = ack {
+                    let _ = ack.send(());
+                }
+            }
+        }
+        stopped
+    }
+}
+
+fn needs_audio_resolution(track: &Track) -> bool {
+    matches!(track.source_name.as_str(), "spotify" | "deezer")
+        && !track
+            .uri
+            .as_deref()
+            .is_some_and(|uri| uri.contains("youtube.com") || uri.contains("youtu.be"))
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug)]
+enum AudioEvent {
+    Frame(Vec<u8>),
+    End(Option<String>),
+}
+
+struct Pipeline {
+    events: mpsc::Receiver<AudioEvent>,
+    pending: Option<Vec<u8>>,
+    /// None for Opus passthrough, where no ffmpeg process exists.
+    child: Option<Child>,
+    ytdlp: Option<Child>,
+    stderr: Arc<Mutex<String>>,
+    /// Why the native YouTube downloader gave up, if it did.
+    feed_error: Arc<Mutex<String>>,
+}
+
+/// How audio gets into ffmpeg.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamMode {
+    /// Original Opus packets straight from YouTube to Discord, no ffmpeg and
+    /// no re-encode. Needs an Opus format and volume 100. Seeks are done by
+    /// skipping packets, so they stay bit-exact too.
+    NativeOpus,
+    /// WhimsLink downloads YouTube itself, the way NodeLink does (ytstream.rs).
+    Native,
+    /// yt-dlp downloads and pipes into ffmpeg. Slower, kept as a fallback.
+    YtdlpPipe,
+    /// ffmpeg opens the source (file or URL) directly.
+    Direct,
+}
+
+impl Pipeline {
+    async fn stop(&mut self) {
+        self.events.close();
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.start_kill();
+        }
+        if let Some(ytdlp) = self.ytdlp.as_mut() {
+            let _ = ytdlp.start_kill();
+        }
+    }
+
+    /// The real reason a stream stopped, if there is one. A natural end of
+    /// track has none.
+    fn failure_detail(&self, reader_error: Option<String>) -> Option<String> {
+        let feed = self
+            .feed_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !feed.is_empty() {
+            return Some(feed);
+        }
+        if let Some(error) = reader_error.filter(|error| !error.is_empty()) {
+            return Some(error);
+        }
+        let stderr = self
+            .stderr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trim()
+            .to_string();
+        if stderr.is_empty() {
+            None
+        } else {
+            Some(stderr.chars().take(500).collect())
+        }
+    }
+
+    /// Like `failure_detail`, but always returns something to show.
+    fn error_detail(&self, reader_error: Option<String>) -> String {
+        self.failure_detail(reader_error)
+            .unwrap_or_else(|| "the audio stream ended unexpectedly".into())
+    }
+}
+
+async fn spawn_pipeline(
+    track: &Track,
+    seek_ms: u64,
+    volume: u64,
+    config: &AudioConfig,
+    mode: StreamMode,
+    stream: Option<&StreamSpec>,
+) -> Result<Pipeline, String> {
+    let source = track
+        .uri
+        .clone()
+        .filter(|uri| !uri.is_empty())
+        .unwrap_or_else(|| {
+            if track.source_name == "youtube" {
+                format!("https://www.youtube.com/watch?v={}", track.identifier)
+            } else {
+                track.identifier.clone()
+            }
+        });
+    let youtube = is_youtube(track, &source);
+    let mode = if youtube { mode } else { StreamMode::Direct };
+    let pipe_download = mode != StreamMode::Direct;
+    let input = stream
+        .map(|spec| spec.url.clone())
+        .unwrap_or_else(|| source.clone());
+
+    if mode == StreamMode::NativeOpus {
+        let video_id =
+            youtube_video_id(track, &source).ok_or("could not work out the YouTube video id")?;
+        let feed_error = Arc::new(Mutex::new(String::new()));
+        let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(32);
+        let (tx, events) = mpsc::channel(32);
+        tokio::spawn(crate::ytstream::feed_opus(
+            video_id,
+            frame_tx,
+            feed_error.clone(),
+            seek_ms,
+        ));
+        tokio::spawn(async move {
+            while let Some(frame) = frame_rx.recv().await {
+                if tx.send(AudioEvent::Frame(frame)).await.is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(AudioEvent::End(None)).await;
+        });
+        return Ok(Pipeline {
+            events,
+            pending: None,
+            child: None,
+            ytdlp: None,
+            stderr: Arc::new(Mutex::new(String::new())),
+            feed_error,
+        });
+    }
+
+    let mut ffmpeg = Command::new(&config.ffmpeg_path);
+    ffmpeg
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    ffmpeg.arg("-hide_banner").arg("-loglevel").arg("error");
+
+    if pipe_download {
+        ffmpeg.stdin(Stdio::piped());
+    } else {
+        ffmpeg.stdin(Stdio::null());
+        ffmpeg.arg("-nostdin");
+        if input.starts_with("http://") || input.starts_with("https://") {
+            ffmpeg
+                .arg("-reconnect")
+                .arg("1")
+                .arg("-reconnect_streamed")
+                .arg("1")
+                .arg("-reconnect_delay_max")
+                .arg("5");
+        }
+        if let Some(spec) = stream.filter(|spec| !spec.headers.is_empty()) {
+            let headers: String = spec
+                .headers
+                .iter()
+                .map(|(name, value)| format!("{name}: {value}\r\n"))
+                .collect();
+            ffmpeg.arg("-headers").arg(headers);
+        }
+    }
+
+    // Input-side seeking is fast for files and direct HTTP streams. A yt-dlp
+    // pipe is not seekable, so ffmpeg has to decode and discard instead.
+    if seek_ms > 0 && !pipe_download {
+        ffmpeg
+            .arg("-ss")
+            .arg(format!("{:.3}", seek_ms as f64 / 1000.0));
+    }
+    ffmpeg
+        .arg("-i")
+        .arg(if pipe_download { "pipe:0" } else { &input });
+    if seek_ms > 0 && pipe_download {
+        ffmpeg
+            .arg("-ss")
+            .arg(format!("{:.3}", seek_ms as f64 / 1000.0));
+    }
+
+    ffmpeg
+        .arg("-vn")
+        .arg("-sn")
+        .arg("-dn")
+        .arg("-map")
+        .arg("0:a:0")
+        .arg("-ac")
+        .arg("2")
+        .arg("-ar")
+        .arg("48000")
+        .arg("-c:a")
+        .arg("libopus")
+        .arg("-b:a")
+        .arg(format!("{}k", config.bitrate_kbps.clamp(32, 512)))
+        .arg("-frame_duration")
+        .arg("20")
+        .arg("-application")
+        .arg("audio");
+    if volume != 100 {
+        ffmpeg
+            .arg("-af")
+            .arg(format!("volume={:.4}", volume.min(1000) as f64 / 100.0));
+    }
+    ffmpeg
+        .arg("-page_duration")
+        .arg("20000")
+        .arg("-flush_packets")
+        .arg("1")
+        .arg("-f")
+        .arg("ogg")
+        .arg("pipe:1");
+
+    let mut child = ffmpeg
+        .spawn()
+        .map_err(|error| format!("could not start {}: {error}", config.ffmpeg_path))?;
+
+    let feed_error = Arc::new(Mutex::new(String::new()));
+    let mut ytdlp = None;
+    match mode {
+        StreamMode::Native => {
+            let video_id = youtube_video_id(track, &source)
+                .ok_or("could not work out the YouTube video id")?;
+            let stdin = child.stdin.take().ok_or("ffmpeg did not provide stdin")?;
+            tokio::spawn(crate::ytstream::feed(video_id, stdin, feed_error.clone()));
+        }
+        StreamMode::YtdlpPipe => {
+            let mut download = Command::new(&config.ytdlp_path);
+            download
+                .kill_on_drop(true)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .arg("--no-playlist")
+                .arg("--no-warnings")
+                .arg("--no-progress")
+                .arg("--no-update")
+                .arg("-f")
+                .arg("bestaudio/best")
+                .args(&config.ytdlp_args)
+                .arg("-o")
+                .arg("-")
+                .arg(&source);
+            let mut download = download
+                .spawn()
+                .map_err(|error| format!("could not start {}: {error}", config.ytdlp_path))?;
+            let mut output = download
+                .stdout
+                .take()
+                .ok_or("yt-dlp did not provide stdout")?;
+            let mut input = child.stdin.take().ok_or("ffmpeg did not provide stdin")?;
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut output, &mut input).await;
+            });
+            ytdlp = Some(download);
+        }
+        StreamMode::Direct | StreamMode::NativeOpus => {}
+    }
+
+    let stdout = child.stdout.take().ok_or("ffmpeg did not provide stdout")?;
+    let (tx, events) = mpsc::channel(32);
+    tokio::spawn(read_ogg_stream_async(stdout, tx));
+
+    let stderr = Arc::new(Mutex::new(String::new()));
+    if let Some(mut child_stderr) = child.stderr.take() {
+        let stderr = stderr.clone();
+        tokio::spawn(async move {
+            let mut buffer = String::new();
+            let _ = child_stderr.read_to_string(&mut buffer).await;
+            *stderr.lock().unwrap_or_else(|e| e.into_inner()) = buffer;
+        });
+    }
+
+    Ok(Pipeline {
+        events,
+        pending: None,
+        child: Some(child),
+        ytdlp,
+        stderr,
+        feed_error,
+    })
+}
+
+/// Starts ffmpeg and waits for the first Opus packet. If a direct YouTube URL
+/// fails (403 and friends) it retries once with yt-dlp piping the audio.
+async fn start_pipeline(
+    track: &Track,
+    seek_ms: u64,
+    volume: u64,
+    config: &AudioConfig,
+    stream: Option<&StreamSpec>,
+) -> Result<Pipeline, String> {
+    let source = track
+        .uri
+        .clone()
+        .filter(|uri| !uri.is_empty())
+        .unwrap_or_default();
+    let modes: &[StreamMode] = if stream.is_some() {
+        &[StreamMode::Direct]
+    } else if is_youtube(track, &source) {
+        // Like NodeLink: pass the original Opus through untouched when nothing
+        // needs to change the audio, otherwise decode it ourselves. yt-dlp is
+        // only the safety net.
+        if volume == 100 {
+            &[
+                StreamMode::NativeOpus,
+                StreamMode::Native,
+                StreamMode::YtdlpPipe,
+            ]
+        } else {
+            &[StreamMode::Native, StreamMode::YtdlpPipe]
+        }
+    } else {
+        &[StreamMode::Direct]
+    };
+    let mut failures: Vec<String> = Vec::new();
+    for (index, mode) in modes.iter().enumerate() {
+        let mut pipeline = spawn_pipeline(track, seek_ms, volume, config, *mode, stream).await?;
+        let wait = Duration::from_secs(config.start_timeout_seconds.max(1));
+        let failure = match timeout(wait, pipeline.events.recv()).await {
+            Ok(Some(AudioEvent::Frame(frame))) => {
+                pipeline.pending = Some(frame);
+                return Ok(pipeline);
+            }
+            Ok(Some(AudioEvent::End(error))) => pipeline.error_detail(error),
+            Ok(None) => "the audio stream closed before producing any sound".to_string(),
+            Err(_) => format!("no audio arrived within {}s", config.start_timeout_seconds),
+        };
+        pipeline.stop().await;
+        let first_line = failure
+            .lines()
+            .next()
+            .unwrap_or("unknown error")
+            .to_string();
+        if index + 1 < modes.len() {
+            warn!(
+                tag = "player",
+                "{:?} streaming failed ({first_line}). Trying {:?}.",
+                mode,
+                modes[index + 1]
+            );
+        }
+        failures.push(format!("{mode:?}: {first_line}"));
+    }
+    // Show every attempt. The last fallback alone usually has the least
+    // useful message.
+    Err(failures.join(" | "))
+}
+
+fn is_youtube(track: &Track, source: &str) -> bool {
+    track.source_name.starts_with("youtube")
+        || source.contains("youtube.com/")
+        || source.contains("youtu.be/")
+}
+
+/// Extracts the 11 character video id from a track, its uri, or a YouTube URL.
+fn youtube_video_id(track: &Track, source: &str) -> Option<String> {
+    let valid = |id: &str| {
+        id.len() == 11
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    };
+    if track.source_name.starts_with("youtube") && valid(&track.identifier) {
+        return Some(track.identifier.clone());
+    }
+    if let Some(rest) = source.split("v=").nth(1) {
+        let id: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if valid(&id) {
+            return Some(id);
+        }
+    }
+    for marker in ["youtu.be/", "/shorts/", "/embed/", "/live/"] {
+        if let Some(rest) = source.split(marker).nth(1) {
+            let id: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            if valid(&id) {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+/// Reads Ogg pages and emits complete Opus packets. Ogg framing is simple
+/// enough that pulling in a full demuxer is unnecessary: a segment shorter than
+/// 255 bytes terminates a packet, while 255 continues it on the next page.
+async fn read_ogg_stream_async<R: AsyncRead + Unpin>(
+    mut reader: R,
+    sender: mpsc::Sender<AudioEvent>,
+) {
+    let result = read_ogg_packets_async(&mut reader, &sender).await;
+    let _ = sender.send(AudioEvent::End(result.err())).await;
+}
+
+async fn read_ogg_packets_async<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    sender: &mpsc::Sender<AudioEvent>,
+) -> Result<(), String> {
+    let mut packet = Vec::new();
+    loop {
+        let mut header = [0u8; 27];
+        if !read_exact_or_eof_async(reader, &mut header).await? {
+            return Ok(());
+        }
+        if &header[..4] != b"OggS" {
+            return Err("ffmpeg output was not an Ogg stream".into());
+        }
+        let segments = header[26] as usize;
+        let mut table = [0u8; 255];
+        reader
+            .read_exact(&mut table[..segments])
+            .await
+            .map_err(|error| format!("truncated Ogg segment table: {error}"))?;
+        let payload_size: usize = table[..segments].iter().map(|size| *size as usize).sum();
+        let mut payload = vec![0u8; payload_size];
+        reader
+            .read_exact(&mut payload)
+            .await
+            .map_err(|error| format!("truncated Ogg page: {error}"))?;
+
+        let mut offset = 0usize;
+        for size in &table[..segments] {
+            let size = *size as usize;
+            packet.extend_from_slice(&payload[offset..offset + size]);
+            offset += size;
+            if size < 255 {
+                if !packet.is_empty()
+                    && !packet.starts_with(b"OpusHead")
+                    && !packet.starts_with(b"OpusTags")
+                {
+                    if sender
+                        .send(AudioEvent::Frame(std::mem::take(&mut packet)))
+                        .await
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                } else {
+                    packet.clear();
+                }
+            }
+            if packet.len() > 1_048_576 {
+                return Err("an Ogg packet exceeded 1 MiB".into());
+            }
+        }
+    }
+}
+
+/// Returns Ok(false) only for a clean EOF before the first byte.
+async fn read_exact_or_eof_async<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    buffer: &mut [u8],
+) -> Result<bool, String> {
+    let mut offset = 0;
+    while offset < buffer.len() {
+        match reader.read(&mut buffer[offset..]).await {
+            Ok(0) if offset == 0 => return Ok(false),
+            Ok(0) => return Err("unexpected end of stream".into()),
+            Ok(size) => offset += size,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(format!("audio read failed: {error}")),
+        }
+    }
+    Ok(true)
+}
+
+/// Best-effort startup diagnostics. Missing tools are not fatal because the
+/// metadata/search API still works without them.
+pub async fn check_tools(config: &AudioConfig) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (name, path, arg) in [
+        ("ffmpeg", config.ffmpeg_path.as_str(), "-version"),
+        ("yt-dlp", config.ytdlp_path.as_str(), "--version"),
+    ] {
+        match timeout(
+            Duration::from_secs(3),
+            Command::new(path)
+                .arg(arg)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status(),
+        )
+        .await
+        {
+            Ok(Ok(status)) if status.success() => {}
+            _ => warnings.push(format!(
+                "{name} was not found at {path:?}; YouTube audio playback will fail until it is installed."
+            )),
+        }
+    }
+    warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn ogg_page(packets: &[&[u8]], continued: bool) -> Vec<u8> {
+        let mut segments = Vec::new();
+        let mut payload = Vec::new();
+        for (index, packet) in packets.iter().enumerate() {
+            let mut left = packet.len();
+            payload.extend_from_slice(packet);
+            while left >= 255 {
+                segments.push(255u8);
+                left -= 255;
+            }
+            // A packet ending on a 255-byte boundary needs a zero terminator,
+            // unless it continues on the next page.
+            if left < 255 && !(continued && index + 1 == packets.len() && left == 0) {
+                segments.push(left as u8);
+            }
+        }
+        let mut page = Vec::new();
+        page.extend_from_slice(b"OggS");
+        page.push(0);
+        page.push(if continued { 1 } else { 0 });
+        page.extend_from_slice(&[0u8; 20]);
+        page.push(segments.len() as u8);
+        page.extend_from_slice(&segments);
+        page.extend_from_slice(&payload);
+        page
+    }
+
+    #[tokio::test]
+    async fn ogg_reader_skips_headers_and_splits_packets() {
+        let audio = [0xF8u8, 0xFF, 0xFE];
+        let mut data = ogg_page(&[b"OpusHead123", b"OpusTags456"], false);
+        data.extend_from_slice(&ogg_page(&[&audio, &audio], false));
+        let (tx, mut rx) = mpsc::channel(8);
+        read_ogg_stream_async(Cursor::new(data), tx).await;
+        for _ in 0..2 {
+            match rx.recv().await {
+                Some(AudioEvent::Frame(frame)) => assert_eq!(frame, audio),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert!(matches!(rx.recv().await, Some(AudioEvent::End(None))));
+    }
+
+    #[tokio::test]
+    async fn ogg_reader_reassembles_a_packet_across_pages() {
+        let long = vec![7u8; 300];
+        let first = &long[..255];
+        let second = &long[255..];
+        let mut data = ogg_page(&[first], true);
+        // The second page starts with the remainder of the continued packet.
+        let mut continuation = ogg_page(&[second], false);
+        continuation[5] = 1;
+        data.extend_from_slice(&continuation);
+        let (tx, mut rx) = mpsc::channel(4);
+        read_ogg_stream_async(Cursor::new(data), tx).await;
+        match rx.recv().await {
+            Some(AudioEvent::Frame(frame)) => assert_eq!(frame, long),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn garbage_is_an_error_not_a_panic() {
+        let (tx, mut rx) = mpsc::channel(4);
+        read_ogg_stream_async(Cursor::new(b"not ogg at all".to_vec()), tx).await;
+        assert!(matches!(rx.recv().await, Some(AudioEvent::End(Some(_)))));
+    }
+
+    #[test]
+    fn lazy_spotify_tracks_are_resolved_but_youtube_tracks_are_not() {
+        let mut track = Track {
+            identifier: "abc".into(),
+            title: "title".into(),
+            author: "artist".into(),
+            length: 1000,
+            is_stream: false,
+            uri: Some("https://open.spotify.com/track/abc".into()),
+            artwork_url: None,
+            isrc: None,
+            source_name: "spotify".into(),
+        };
+        assert!(needs_audio_resolution(&track));
+        track.uri = Some("https://www.youtube.com/watch?v=abc".into());
+        assert!(!needs_audio_resolution(&track));
+    }
+}

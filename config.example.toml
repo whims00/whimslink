@@ -1,0 +1,125 @@
+# whimslink/config.example.toml
+# Copy to config.toml and edit. WHIMSLINK_* and documented source env vars override these values.
+# At startup, new template settings are added without replacing your values;
+# settings removed from this template are kept as comments at the end.
+
+[server]
+host = "0.0.0.0"
+port = 2333
+password = "change-me-to-something-long"
+
+[sources.youtube]
+enabled = true
+
+[sources.soundcloud]
+enabled = true
+# Optional. Leave empty and WhimsLink finds a client id by itself.
+client_id = ""
+
+# Deezer only provides search and metadata. Its audio is encrypted, so tracks
+# are played from the matching YouTube upload.
+[sources.deezer]
+enabled = true
+
+[sources.bandcamp]
+enabled = true
+
+[sources.audiomack]
+enabled = true
+
+[sources.spotify]
+enabled = false
+country = "AU"
+# Both client credentials are OPTIONAL. When both are set, official Spotify
+# client-credentials auth is tried first. Otherwise WhimsLink uses native
+# anonymous web-player authentication, which needs no Spotify account or app.
+# Environment overrides: WHIMSLINK_SPOTIFY_CLIENT_ID / SPOTIFY_CLIENT_ID and
+# WHIMSLINK_SPOTIFY_CLIENT_SECRET / SPOTIFY_CLIENT_SECRET.
+# Keep the secret out of source control.
+client_id = ""
+client_secret = ""
+# Optional external token service, used only as the final fallback and only
+# when explicitly enabled. It must return JSON containing accessToken (and
+# optionally accessTokenExpirationTimestampMs).
+external_auth_enabled = false
+external_auth_url = "http://get.1lucas1apk.fun/spotify/gettoken"
+
+[player]
+max_players = 100
+buffer_seconds = 5
+
+# How Spotify lookups behave. The default matches NodeLink: playlist, album,
+# artist and search results return Spotify metadata instantly and the playable
+# YouTube audio is resolved when a track is actually played (then cached).
+#
+#   mode = "lazy"   metadata now, audio on play       (NodeLink-compatible)
+#   mode = "eager"  resolve every track before replying
+#
+# Clients that need playable YouTube URIs up front can also pass
+# `?resolve=audio` (or `?eager=true`) on /v4/loadtracks without changing this
+# file. WHIMSLINK_RESOLVE_MODE overrides mode.
+[resolve]
+mode = "lazy"
+# Maximum concurrent upstream lookups across the whole node.
+concurrency = 16
+request_timeout_seconds = 10
+# Attempts per upstream request (1 disables retries).
+request_attempts = 2
+# Highest accepted `limit` on /v4/loadtracks. No arbitrary low cap.
+max_limit = 10000
+# Warm the first N tracks of a lazily loaded collection so the first play is
+# fast. Set prefetch = false to disable.
+prefetch = true
+prefetch_tracks = 10
+# ISRC enrichment budget per collection in eager mode (0 disables it).
+isrc_lookup_limit = 100
+isrc_concurrency = 8
+# Open the circuit breaker after this many consecutive upstream failures and
+# stop hammering the source for the cooldown period.
+breaker_threshold = 6
+breaker_cooldown_seconds = 15
+# A track with no usable audio match is remembered for this long so repeated
+# requests fail fast instead of searching again.
+negative_ttl_seconds = 300
+
+[cache]
+# Metadata and resolved-track caches. Enabled by default; both are bounded.
+enabled = true
+metadata_ttl_seconds = 3600
+track_ttl_seconds = 86400
+max_entries = 20000
+# Persist resolved tracks across restarts. Set disk = true to enable.
+disk = false
+disk_path = "whimslink-cache.json"
+flush_interval_seconds = 60
+
+[logging]
+# Levels: trace, debug, info, warn, error, off
+level = "info"
+
+# SponsorBlock: skip sponsors, intros, outros and similar parts of YouTube
+# tracks. Clients can also turn it on per player through
+# PATCH /v4/sessions/{sessionId}/players/{guildId}/sponsorblock.
+[sponsorblock]
+enabled = false
+api = "https://sponsor.ajay.app"
+categories = ["sponsor", "selfpromo", "interaction", "intro", "outro", "preview", "music_offtopic", "filler"]
+action_types = ["skip"]
+skip_margin_ms = 150
+
+# Audio playback and Discord voice streaming. WhimsLink decodes audio with ffmpeg
+# and sends Opus frames over the Discord voice gateway (transport encryption +
+# DAVE end-to-end encryption). Set enabled = false to keep resolving tracks
+# without ever connecting to a voice server.
+[audio]
+enabled = true
+# ffmpeg executable (decodes the source to Ogg/Opus at 48 kHz stereo).
+ffmpeg_path = "ffmpeg"
+# yt-dlp executable (turns YouTube page URLs into direct audio streams).
+ytdlp_path = "yt-dlp"
+# Opus bitrate for the outgoing Discord stream, in kbps.
+bitrate_kbps = 128
+# How long to wait for the first Opus frame before reporting a failed load.
+start_timeout_seconds = 20
+# Extra arguments inserted before the URL passed to yt-dlp.
+ytdlp_args = []

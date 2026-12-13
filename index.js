@@ -10,7 +10,7 @@ if (typeof fetch !== "function") {
   process.exit(1);
 }
 
-const REPO = process.env.WHIMSLINK_REPO || "YOURNAME/whimslink";
+const REPO = process.env.WHIMSLINK_REPO || "whims00/whimslink";
 const CHECK_MS = Number(process.env.WHIMSLINK_UPDATE_MINUTES || 10) * 60 * 1000;
 const AUTO_UPDATE = process.env.WHIMSLINK_AUTO_UPDATE !== "false";
 const TOKEN = process.env.GITHUB_TOKEN || ""; // only needed for a private repo
