@@ -221,6 +221,7 @@ impl SpotifySource {
         limit: Option<usize>,
         eager: bool,
     ) -> Result<Value, String> {
+        let total = tracks.len();
         let records = track_records(limit_tracks(tracks, limit))?;
         if records.is_empty() {
             return Ok(json!({ "loadType": "empty", "data": {} }));
@@ -231,14 +232,14 @@ impl SpotifySource {
             // audio cache for the tracks a listener is most likely to play.
             let values: Vec<Value> = records.iter().map(SpotifyTrackRecord::lazy_json).collect();
             self.spawn_prefetch(records, youtube);
-            return Ok(playlist_json(name, values));
+            return Ok(playlist_json(name, values, total));
         }
 
         let values = self.render(records, youtube, true).await?;
         if values.is_empty() {
             return Ok(json!({ "loadType": "empty", "data": {} }));
         }
-        Ok(playlist_json(name, values))
+        Ok(playlist_json(name, values, total))
     }
 
     async fn render(
@@ -762,12 +763,12 @@ impl SpotifySource {
     }
 }
 
-fn playlist_json(name: String, tracks: Vec<Value>) -> Value {
+fn playlist_json(name: String, tracks: Vec<Value>, total: usize) -> Value {
     json!({
         "loadType": "playlist",
         "data": {
             "info": { "name": name, "selectedTrack": 0 },
-            "pluginInfo": {},
+            "pluginInfo": { "totalTracks": total, "isPartial": tracks.len() < total },
             "tracks": tracks
         }
     })

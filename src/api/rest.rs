@@ -433,19 +433,103 @@ fn flag(map: &HashMap<String, String>, name: &str) -> bool {
 /// Spotify collections are answered from metadata unless `?resolve=audio` is
 /// given (or `resolve.mode = "eager"` is configured), which keeps large
 /// playlists as fast to load as NodeLink.
+///
+/// Besides `identifier` it understands `limit` and `offset`, so a client can
+/// start playing the first track of a big playlist right away and fetch the
+/// rest while it plays. Playlist results say how many tracks there are in
+/// total (`pluginInfo.totalTracks`) and where the next window starts
+/// (`pluginInfo.nextOffset`).
 pub async fn load_tracks(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Json<Value> {
+    let offset = q
+        .get("offset")
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(state.config.resolve.max_limit);
+    let limit = q
+        .get("limit")
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .map(|value| value.clamp(1, state.config.resolve.max_limit.max(1)));
+    let Json(result) = load_tracks_inner(state, q).await;
+    Json(window_result(result, offset, limit))
+}
+
+/// Keeps `limit` tracks starting at `offset` and annotates playlists with
+/// what is left.
+fn window_result(mut result: Value, offset: usize, limit: Option<usize>) -> Value {
+    if offset == 0 && limit.is_none() {
+        return result;
+    }
+    let take = limit.unwrap_or(usize::MAX);
+    let window = |list: &mut Vec<Value>| {
+        let end = offset.saturating_add(take).min(list.len());
+        let start = offset.min(end);
+        *list = list.drain(start..end).collect();
+    };
+    match result["loadType"].as_str() {
+        Some("playlist") => {
+            let fetched = result["data"]["tracks"].as_array().map_or(0, Vec::len);
+            if let Some(list) = result["data"]["tracks"].as_array_mut().map(std::mem::take) {
+                let mut list = list;
+                window(&mut list);
+                let returned = list.len();
+                let known_total = result["data"]["pluginInfo"]["totalTracks"]
+                    .as_u64()
+                    .map(|n| n as usize);
+                let total = known_total.unwrap_or(fetched).max(offset + returned);
+                result["data"]["tracks"] = Value::Array(list);
+                let info = &mut result["data"]["pluginInfo"];
+                if !info.is_object() {
+                    *info = json!({});
+                }
+                info["totalTracks"] = json!(total);
+                info["isPartial"] = json!(offset + returned < total);
+                if offset + returned < total {
+                    info["nextOffset"] = json!(offset + returned);
+                }
+            }
+            if result["data"]["tracks"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+            {
+                return json!({ "loadType": "empty", "data": {} });
+            }
+        }
+        Some("search") => {
+            if let Some(list) = result["data"].as_array_mut() {
+                window(list);
+                if list.is_empty() {
+                    return json!({ "loadType": "empty", "data": {} });
+                }
+            }
+        }
+        _ => {}
+    }
+    result
+}
+
+async fn load_tracks_inner(state: Arc<AppState>, q: HashMap<String, String>) -> Json<Value> {
     // Strip control characters and cap the length so a crafted identifier can't forge log lines.
     let id: String = q
         .get("identifier")
         .map(|s| s.chars().filter(|c| !c.is_control()).take(200).collect())
         .unwrap_or_default();
+    let max_limit = state.config.resolve.max_limit.max(1);
+    let offset = q
+        .get("offset")
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(max_limit);
+    // The sources load from the start, so they fetch offset + limit tracks and
+    // the wrapper above cuts the window out.
     let limit = q
         .get("limit")
         .and_then(|value| value.trim().parse::<usize>().ok())
-        .map(|value| value.clamp(1, state.config.resolve.max_limit.max(1)));
+        .map(|value| value.clamp(1, max_limit))
+        .map(|value| value.saturating_add(offset).min(max_limit))
+        .or((offset > 0).then_some(max_limit));
     let eager = flag(&q, "resolve") || flag(&q, "eager");
     let refresh = flag(&q, "refresh");
 
@@ -802,6 +886,82 @@ pub async fn delete_sponsorblock(
     let target = sponsorblock_target(&state, &session_id, &guild_id, &path)?;
     target.lock().unwrap_or_else(|e| e.into_inner()).clear();
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    fn playlist(count: usize, total: Option<usize>) -> Value {
+        let tracks: Vec<Value> = (0..count)
+            .map(|i| json!({"info": {"identifier": i.to_string()}}))
+            .collect();
+        let mut plugin = json!({});
+        if let Some(total) = total {
+            plugin["totalTracks"] = json!(total);
+        }
+        json!({"loadType": "playlist", "data": {"info": {"name": "p"}, "pluginInfo": plugin, "tracks": tracks}})
+    }
+
+    fn ids(result: &Value) -> Vec<String> {
+        result["data"]["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["info"]["identifier"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn the_first_slice_reports_what_is_left() {
+        // The source fetched offset + limit = 2 of 10 tracks.
+        let result = window_result(playlist(2, Some(10)), 0, Some(2));
+        assert_eq!(ids(&result), ["0", "1"]);
+        assert_eq!(result["data"]["pluginInfo"]["totalTracks"], 10);
+        assert_eq!(result["data"]["pluginInfo"]["isPartial"], true);
+        assert_eq!(result["data"]["pluginInfo"]["nextOffset"], 2);
+    }
+
+    #[test]
+    fn the_follow_up_returns_only_the_rest() {
+        let result = window_result(playlist(10, Some(10)), 2, None);
+        assert_eq!(ids(&result), ["2", "3", "4", "5", "6", "7", "8", "9"]);
+        assert_eq!(result["data"]["pluginInfo"]["isPartial"], false);
+        assert!(result["data"]["pluginInfo"].get("nextOffset").is_none());
+    }
+
+    #[test]
+    fn windows_chain_without_gaps_or_repeats() {
+        let first = window_result(playlist(3, Some(9)), 0, Some(3));
+        let next = first["data"]["pluginInfo"]["nextOffset"].as_u64().unwrap() as usize;
+        let second = window_result(playlist(next + 3, Some(9)), next, Some(3));
+        assert_eq!(ids(&first), ["0", "1", "2"]);
+        assert_eq!(ids(&second), ["3", "4", "5"]);
+    }
+
+    #[test]
+    fn an_unknown_total_is_taken_from_what_was_fetched() {
+        let result = window_result(playlist(5, None), 0, Some(2));
+        assert_eq!(ids(&result), ["0", "1"]);
+        assert_eq!(result["data"]["pluginInfo"]["totalTracks"], 5);
+        assert_eq!(result["data"]["pluginInfo"]["nextOffset"], 2);
+    }
+
+    #[test]
+    fn past_the_end_is_empty_and_no_window_changes_nothing() {
+        assert_eq!(
+            window_result(playlist(3, Some(3)), 5, None)["loadType"],
+            "empty"
+        );
+        let untouched = playlist(3, None);
+        assert_eq!(window_result(untouched.clone(), 0, None), untouched);
+    }
+
+    #[test]
+    fn search_results_are_windowed_too() {
+        let search = json!({"loadType": "search", "data": [{"a": 1}, {"a": 2}, {"a": 3}]});
+        assert_eq!(window_result(search, 1, Some(1))["data"], json!([{"a": 2}]));
+    }
 }
 
 #[cfg(test)]
