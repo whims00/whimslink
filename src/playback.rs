@@ -237,6 +237,7 @@ async fn run_guild(
                             let generation = next_generation;
                             next_generation += 1;
                             let (track_cmd_tx, track_rx) = mpsc::unbounded_channel();
+                            let (swap_tx, swap_rx) = mpsc::unbounded_channel();
                             let start_ms = request.position_ms.unwrap_or(0);
                             let shared = Arc::new(SharedState::new(
                                 start_ms,
@@ -257,6 +258,11 @@ async fn run_guild(
                                     .clone()
                                     .unwrap_or_else(|| track.encode()),
                                 user_data: request.user_data.clone(),
+                                swap_tx,
+                                swap_rx,
+                                swap_id: 0,
+                                swap_inflight: false,
+                                swap_pending: None,
                                 lyrics_slot: Arc::new(Mutex::new(LyricsSlot::Idle)),
                                 lyrics_announced: false,
                                 lyrics_index: None,
@@ -353,6 +359,16 @@ struct TrackTask {
     /// What the client sent, echoed in every event about this track.
     client_encoded: String,
     user_data: Value,
+    /// Changing the volume prepares a second pipeline while the first one
+    /// keeps playing, then swaps them without a gap.
+    swap_tx: mpsc::UnboundedSender<SwapResult>,
+    swap_rx: mpsc::UnboundedReceiver<SwapResult>,
+    swap_id: u64,
+    swap_inflight: bool,
+    swap_pending: Option<Swap>,
+    lyrics_slot: Arc<Mutex<LyricsSlot>>,
+    lyrics_announced: bool,
+    lyrics_index: Option<usize>,
 }
 
 /// Where the lyrics of the current track are.
@@ -365,6 +381,23 @@ enum LyricsSlot {
     },
     Missing,
 }
+
+/// How far ahead of the playhead a replacement pipeline starts. It only sets
+/// how much the new stream has to skip to line up, playback never waits on it.
+const SWAP_LEAD_MS: u64 = 3_000;
+
+struct SwapResult {
+    id: u64,
+    target_ms: u64,
+    result: Result<Pipeline, String>,
+}
+
+struct Swap {
+    pipeline: Pipeline,
+    /// Where in the track the new pipeline's first packet is.
+    target_ms: u64,
+    /// How far the new pipeline has been advanced so far.
+    aligned_ms: u64,
 }
 
 async fn run_track(mut task: TrackTask) {
@@ -605,12 +638,8 @@ impl TrackTask {
                             if volume != self.volume {
                                 self.volume = volume;
                                 self.sync_shared();
-                                if let Err(error) = self.restart_at(self.position()).await {
-                                    self.fail(error);
-                                    self.finish_pipeline().await;
-                                    self.notify_ended();
-                                    break;
-                                }
+                                // The song keeps playing while the new volume is prepared.
+                                self.begin_swap();
                             }
                         }
                         TrackCommand::Seek(position) => {
@@ -627,14 +656,30 @@ impl TrackTask {
                         }
                     }
                 }
+                result = self.swap_rx.recv() => {
+                    if let Some(result) = result {
+                        self.on_swap_result(result).await;
+                    }
+                }
                 event = async {
                     match self.pipeline.as_mut() {
-                        Some(pipeline) if !self.paused => pipeline.events.recv().await,
+                        Some(pipeline) if !self.paused => match pipeline.pending.take() {
+                            // The frame that proved the stream works comes first.
+                            Some(frame) => Some(AudioEvent::Frame(frame)),
+                            None => pipeline.events.recv().await,
+                        },
                         _ => std::future::pending().await,
                     }
                 } => {
                     match event {
-                        Some(AudioEvent::Frame(frame)) => self.send_frame(frame).await,
+                        Some(AudioEvent::Frame(frame)) => {
+                            self.send_frame(frame).await;
+                            self.try_swap().await;
+                        }
+                        // The old stream ran out while its replacement is on the way.
+                        Some(AudioEvent::End(_)) | None if self.swap_inflight || self.swap_pending.is_some() => {
+                            self.finish_pipeline().await;
+                        }
                         Some(AudioEvent::End(error)) => {
                             let detail = self
                                 .pipeline
@@ -819,34 +864,110 @@ impl TrackTask {
     }
 
     async fn prepare_source(&self) -> Result<(Track, Option<StreamSpec>), String> {
-        if needs_audio_resolution(&self.track) {
-            let resolved = self
-                .context
-                .youtube
-                .resolve_spotify_track(&self.track)
-                .await?;
-            return Ok(((*resolved).clone(), None));
+        prepare_source(&self.context, &self.track).await
+    }
+
+    fn cancel_swap(&mut self) {
+        self.swap_id += 1;
+        self.swap_inflight = false;
+        self.swap_pending = None;
+    }
+
+    /// Starts a replacement pipeline a little ahead of the playhead, with the
+    /// current volume. Nothing changes for the listener until it is ready.
+    fn begin_swap(&mut self) {
+        self.cancel_swap();
+        let id = self.swap_id;
+        let target_ms = self.position() + SWAP_LEAD_MS;
+        let context = self.context.clone();
+        let track = self.track.clone();
+        let volume = self.volume;
+        let tx = self.swap_tx.clone();
+        self.swap_inflight = true;
+        tokio::spawn(async move {
+            let result = async {
+                let (resolved, stream) = prepare_source(&context, &track).await?;
+                start_pipeline(
+                    &resolved,
+                    target_ms,
+                    volume,
+                    &context.audio,
+                    stream.as_ref(),
+                )
+                .await
+            }
+            .await;
+            let _ = tx.send(SwapResult {
+                id,
+                target_ms,
+                result,
+            });
+        });
+    }
+
+    async fn on_swap_result(&mut self, swap: SwapResult) {
+        if swap.id != self.swap_id {
+            // A newer change replaced this one. Dropping the pipeline stops it.
+            return;
         }
-        match self.context.sources.stream(&self.track).await {
-            Some(Ok(spec)) => Ok((self.track.clone(), Some(spec))),
-            Some(Err(error)) if self.track.source_name == "audiomack" => {
+        self.swap_inflight = false;
+        match swap.result {
+            Ok(pipeline) => {
+                self.swap_pending = Some(Swap {
+                    pipeline,
+                    target_ms: swap.target_ms,
+                    aligned_ms: swap.target_ms,
+                });
+                self.try_swap().await;
+            }
+            Err(error) => {
                 warn!(
                     tag = "player",
-                    "Audiomack gave no stream ({error}). Looking for the song on YouTube."
+                    "Could not apply the new volume in guild {}: {error}", self.guild_id
                 );
-                let resolved = self
-                    .context
-                    .youtube
-                    .resolve_spotify_track(&self.track)
-                    .await?;
-                Ok(((*resolved).clone(), None))
+                if self.pipeline.is_none() {
+                    self.fail(error);
+                }
             }
-            Some(Err(error)) => Err(error),
-            None => Ok((self.track.clone(), None)),
         }
     }
 
+    /// Switches to the prepared pipeline once the playhead has reached it.
+    async fn try_swap(&mut self) {
+        let now = self.position();
+        let has_old = self.pipeline.is_some();
+        let Some(swap) = self.swap_pending.as_mut() else {
+            return;
+        };
+        if has_old {
+            if now < swap.target_ms {
+                return;
+            }
+            if !align_pipeline(&mut swap.pipeline, &mut swap.aligned_ms, now) {
+                return;
+            }
+        }
+        let Some(swap) = self.swap_pending.take() else {
+            return;
+        };
+        self.base_ms = swap.aligned_ms;
+        self.paused_position = swap.aligned_ms;
+        self.started_at = Instant::now();
+        let old = self.pipeline.replace(swap.pipeline);
+        if let Some(mut old) = old {
+            old.stop().await;
+        }
+        self.sync_shared();
+        info!(
+            tag = "player",
+            "Switched streams at {}ms in guild {} without interrupting playback.",
+            swap.aligned_ms,
+            self.guild_id
+        );
+    }
+
     async fn restart_at(&mut self, position: u64) -> Result<(), String> {
+        self.cancel_swap();
         let (resolved, stream) = self.prepare_source().await?;
         self.finish_pipeline().await;
         let pipeline = start_pipeline(
@@ -902,6 +1023,8 @@ impl TrackTask {
 }
 
 fn needs_audio_resolution(track: &Track) -> bool {
+    // Spotify and Deezer have no playable audio of their own, so the song is
+    // found on YouTube.
     matches!(track.source_name.as_str(), "spotify" | "deezer")
         && !track
             .uri
@@ -1125,14 +1248,14 @@ async fn spawn_pipeline(
                 .arg("1")
                 .arg("-reconnect_delay_max")
                 .arg("5");
-        }
-        if let Some(spec) = stream.filter(|spec| !spec.headers.is_empty()) {
-            let headers: String = spec
-                .headers
-                .iter()
-                .map(|(name, value)| format!("{name}: {value}\r\n"))
-                .collect();
-            ffmpeg.arg("-headers").arg(headers);
+            if let Some(spec) = stream.filter(|spec| !spec.headers.is_empty()) {
+                let headers: String = spec
+                    .headers
+                    .iter()
+                    .map(|(name, value)| format!("{name}: {value}\r\n"))
+                    .collect();
+                ffmpeg.arg("-headers").arg(headers);
+            }
         }
     }
 
@@ -1482,6 +1605,71 @@ pub async fn check_tools(config: &AudioConfig) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    fn test_pipeline(frames: usize, then_end: bool) -> Pipeline {
+        let (tx, events) = mpsc::channel(64);
+        for index in 0..frames {
+            // 0xFC is a 20 ms Opus packet header.
+            tx.try_send(AudioEvent::Frame(vec![0xFC, index as u8]))
+                .unwrap();
+        }
+        if then_end {
+            tx.try_send(AudioEvent::End(None)).unwrap();
+        }
+        // Keep the sender alive so an empty channel reads as "no data yet".
+        std::mem::forget(tx);
+        Pipeline {
+            events,
+            pending: None,
+            child: None,
+            ytdlp: None,
+            stderr: Arc::new(Mutex::new(String::new())),
+            feed_error: Arc::new(Mutex::new(String::new())),
+            _slot: None,
+        }
+    }
+
+    #[test]
+    fn a_new_stream_skips_exactly_the_time_that_passed_while_it_started() {
+        let mut pipeline = test_pipeline(10, false);
+        let mut aligned = 3_000;
+        // The playhead is 100 ms past where the new stream began: 5 frames.
+        assert!(align_pipeline(&mut pipeline, &mut aligned, 3_100));
+        assert_eq!(aligned, 3_100);
+        // The next packet is the sixth one, nothing was lost or repeated.
+        assert_eq!(
+            pipeline.events.try_recv().ok().map(|e| match e {
+                AudioEvent::Frame(f) => f[1],
+                AudioEvent::End(_) => 255,
+            }),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn an_already_aligned_stream_is_left_alone() {
+        let mut pipeline = test_pipeline(3, false);
+        let mut aligned = 3_000;
+        assert!(align_pipeline(&mut pipeline, &mut aligned, 3_000));
+        assert_eq!(aligned, 3_000);
+        assert!(pipeline.pending.is_none());
+    }
+
+    #[test]
+    fn alignment_waits_when_the_new_stream_has_not_delivered_enough_yet() {
+        let mut pipeline = test_pipeline(2, false);
+        let mut aligned = 0;
+        assert!(!align_pipeline(&mut pipeline, &mut aligned, 200));
+        // Progress is kept so the next attempt continues from there.
+        assert_eq!(aligned, 40);
+    }
+
+    #[test]
+    fn a_stream_that_already_ended_still_switches() {
+        let mut pipeline = test_pipeline(1, true);
+        let mut aligned = 0;
+        assert!(align_pipeline(&mut pipeline, &mut aligned, 500));
+    }
+
     use super::*;
     use std::io::Cursor;
 
@@ -1570,4 +1758,50 @@ mod tests {
         track.uri = Some("https://www.youtube.com/watch?v=abc".into());
         assert!(!needs_audio_resolution(&track));
     }
+}
+
+/// Works out what to actually play for this track: the YouTube match for
+/// Spotify and Deezer, a direct stream for SoundCloud, Bandcamp and
+/// Audiomack, or the track itself.
+async fn prepare_source(
+    context: &PlaybackContext,
+    track: &Track,
+) -> Result<(Track, Option<StreamSpec>), String> {
+    if needs_audio_resolution(track) {
+        let resolved = context.youtube.resolve_spotify_track(track).await?;
+        return Ok(((*resolved).clone(), None));
+    }
+    match context.sources.stream(track).await {
+        Some(Ok(spec)) => Ok((track.clone(), Some(spec))),
+        Some(Err(error)) if track.source_name == "audiomack" => {
+            // NodeLink falls back to another source when Audiomack will
+            // not hand out a stream. Do the same with the YouTube match.
+            warn!(
+                tag = "player",
+                "Audiomack gave no stream ({error}). Looking for the song on YouTube."
+            );
+            let resolved = context.youtube.resolve_spotify_track(track).await?;
+            Ok(((*resolved).clone(), None))
+        }
+        Some(Err(error)) => Err(error),
+        None => Ok((track.clone(), None)),
+    }
+}
+
+/// Advances a freshly started pipeline until its next packet lines up with
+/// `now`. Returns false while it needs more frames than it has delivered yet.
+fn align_pipeline(pipeline: &mut Pipeline, aligned_ms: &mut u64, now: u64) -> bool {
+    while *aligned_ms < now {
+        let frame = match pipeline.pending.take() {
+            Some(frame) => frame,
+            None => match pipeline.events.try_recv() {
+                Ok(AudioEvent::Frame(frame)) => frame,
+                // The new stream is over already, the caller switches anyway.
+                Ok(AudioEvent::End(_)) => return true,
+                Err(_) => return false,
+            },
+        };
+        *aligned_ms += crate::voice::opus_duration_ms(&frame).round() as u64;
+    }
+    true
 }
