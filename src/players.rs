@@ -15,6 +15,12 @@ pub struct Player {
     pub session_id: String,
     pub guild_id: String,
     pub track: Option<Track>,
+    /// The client's own `encoded` string for `track`, echoed back to it.
+    /// Stored separately because the resolved audio `track` may differ from
+    /// the track (e.g. a Spotify track) the client asked to play.
+    pub encoded: Option<String>,
+    /// The client's `userData` for `track`; `{}` until a track is sent.
+    pub user_data: Value,
     pub volume: u64,
     pub paused: bool,
     pub voice_endpoint: Option<String>,
@@ -124,6 +130,8 @@ impl Players {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(player) = inner.get_mut(key) {
             player.track = None;
+            player.encoded = None;
+            player.user_data = json!({});
             player.position_ms = 0;
             player.updated_at = Instant::now();
         }
@@ -151,9 +159,19 @@ impl Players {
 
 impl Player {
     pub fn to_json(&self) -> Value {
+        let track = self.track.as_ref().map(|track| {
+            let mut value = track.to_json();
+            // Echo the client's own encoded string and userData, not the
+            // resolved audio track's.
+            if let Some(encoded) = &self.encoded {
+                value["encoded"] = json!(encoded);
+            }
+            value["userData"] = self.user_data.clone();
+            value
+        });
         json!({
             "guildId": self.guild_id,
-            "track": self.track.as_ref().map(Track::to_json),
+            "track": track,
             "volume": self.volume,
             "paused": self.paused,
             "state": {
@@ -182,6 +200,8 @@ mod tests {
             session_id: session.into(),
             guild_id: guild.into(),
             track: None,
+            encoded: None,
+            user_data: json!({}),
             volume: 100,
             paused: false,
             voice_endpoint: None,

@@ -20,7 +20,7 @@ use crate::{
     sources::{track::Track, youtube::YoutubeSource},
     voice::{VoiceCredentials, VoiceHandle, VoiceManager},
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     process::Stdio,
@@ -53,6 +53,13 @@ pub struct PlaybackContext {
 #[derive(Clone)]
 pub struct PlaybackRequest {
     pub track: Option<Track>,
+    /// The client's own `encoded` string and `userData` for that track.
+    pub encoded: Option<String>,
+    pub user_data: Value,
+    /// True only when this request itself carried a track to play. Updates
+    /// without one (loop, queue edits, volume, pause...) must never swap or
+    /// restart the track that is already playing.
+    pub explicit_track: bool,
     /// Only set when the client explicitly asked to seek. Updates that leave
     /// it out (pause, volume, shuffle, loop...) must not move the playhead.
     pub position_ms: Option<u64>,
@@ -191,9 +198,13 @@ async fn run_guild(
                     }
                     Some(track) => {
                         let encoded = track.encode();
-                        let replace = current
-                            .as_ref()
-                            .is_some_and(|current| current.encoded != encoded);
+                        // The stored player track can be the YouTube match of a
+                        // Spotify track, which never equals what is playing.
+                        // Only an explicit new track may replace the current one.
+                        let replace = request.explicit_track
+                            && current
+                                .as_ref()
+                                .is_some_and(|current| current.encoded != encoded);
                         if replace {
                             stop_current(&mut current, "replaced").await;
                         }
@@ -241,6 +252,11 @@ async fn run_guild(
                                 guild_tx: tx.clone(),
                                 rx: track_rx,
                                 track: track.clone(),
+                                client_encoded: request
+                                    .encoded
+                                    .clone()
+                                    .unwrap_or_else(|| track.encode()),
+                                user_data: request.user_data.clone(),
                                 lyrics_slot: Arc::new(Mutex::new(LyricsSlot::Idle)),
                                 lyrics_announced: false,
                                 lyrics_index: None,
@@ -334,6 +350,9 @@ struct TrackTask {
     pipeline: Option<Pipeline>,
     next_deadline: Instant,
     ended: bool,
+    /// What the client sent, echoed in every event about this track.
+    client_encoded: String,
+    user_data: Value,
 }
 
 /// Where the lyrics of the current track are.
@@ -402,7 +421,7 @@ impl TrackTask {
                 "op": "event",
                 "type": "TrackStartEvent",
                 "guildId": self.guild_id,
-                "track": self.track.to_json(),
+                "track": self.track_json(),
             }),
         );
         info!(
@@ -738,6 +757,14 @@ impl TrackTask {
         );
     }
 
+    /// The track as the client knows it: its own `encoded` string and userData.
+    fn track_json(&self) -> Value {
+        let mut value = self.track.to_json();
+        value["encoded"] = json!(self.client_encoded);
+        value["userData"] = self.user_data.clone();
+        value
+    }
+
     fn emit_end(&self, reason: &'static str) {
         if self.ended {
             return;
@@ -748,7 +775,7 @@ impl TrackTask {
                 "op": "event",
                 "type": "TrackEndEvent",
                 "guildId": self.guild_id,
-                "track": self.track.to_json(),
+                "track": self.track_json(),
                 "reason": reason,
             }),
         );
@@ -761,7 +788,7 @@ impl TrackTask {
                 "op": "event",
                 "type": "TrackExceptionEvent",
                 "guildId": self.guild_id,
-                "track": self.track.to_json(),
+                "track": self.track_json(),
                 "exception": {
                     "message": message,
                     "severity": "common",

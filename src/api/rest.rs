@@ -201,6 +201,15 @@ pub async fn update_player(
     }
     let mut parts: Vec<String> = Vec::new();
 
+    let explicit_track = matches!(body.pointer("/track/encoded"), Some(Value::String(_)));
+    let raw_encoded = body
+        .pointer("/track/encoded")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let raw_user_data = body
+        .pointer("/track/userData")
+        .filter(|value| value.is_object())
+        .cloned();
     let decoded = match body.pointer("/track/encoded") {
         Some(Value::Null) => {
             parts.push("stop track".into());
@@ -255,6 +264,21 @@ pub async fn update_player(
         session_id: session_id.clone(),
         guild_id: guild_id.clone(),
         track: track.clone(),
+        // A new track brings its own encoded string and userData. Otherwise the
+        // ones stored for the track that is already playing stay.
+        encoded: if explicit_track {
+            raw_encoded.clone()
+        } else {
+            existing.as_ref().and_then(|player| player.encoded.clone())
+        },
+        user_data: if explicit_track {
+            raw_user_data.clone().unwrap_or_else(|| json!({}))
+        } else {
+            existing
+                .as_ref()
+                .map(|player| player.user_data.clone())
+                .unwrap_or_else(|| json!({}))
+        },
         volume: body
             .get("volume")
             .and_then(Value::as_u64)
@@ -330,6 +354,9 @@ pub async fn update_player(
         context,
         PlaybackRequest {
             track: player.track.clone(),
+            encoded: player.encoded.clone(),
+            user_data: player.user_data.clone(),
+            explicit_track,
             position_ms,
             volume: player.volume,
             paused: player.paused,
