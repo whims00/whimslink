@@ -465,11 +465,13 @@ impl TrackTask {
         Ok(())
     }
 
+    /// Fetches SponsorBlock segments when due and skips the segment playback
+    /// has reached. Only YouTube tracks have segments, like in NodeLink.
     async fn sponsorblock_tick(&mut self) -> Result<(), String> {
-        if self.paused
-            || self.pipeline.is_none()
-            || !matches!(self.track.source_name.as_str(), "youtube" | "ytmusic")
-        {
+        if self.paused || self.pipeline.is_none() {
+            return Ok(());
+        }
+        if !matches!(self.track.source_name.as_str(), "youtube" | "ytmusic") {
             return Ok(());
         }
         let state = self.context.sponsorblock.state(&self.key);
@@ -501,6 +503,10 @@ impl TrackTask {
         if let Some((epoch, key, categories, action_types)) = fetch {
             let api = self.context.sponsorblock.api().to_string();
             let state = state.clone();
+            let sessions = self.context.sessions.clone();
+            let session_id = self.session_id.clone();
+            let guild_id = self.guild_id.clone();
+            let video_id = video_id.clone();
             tokio::spawn(async move {
                 let segments = crate::sponsorblock::fetch_segments(
                     &api,
@@ -509,16 +515,64 @@ impl TrackTask {
                     &action_types,
                 )
                 .await;
-                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.epoch != epoch || guard.fetch_key.as_deref() != Some(key.as_str()) {
-                    return;
+                {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    // A new track or new settings arrived while this was running.
+                    if guard.epoch != epoch || guard.fetch_key.as_deref() != Some(key.as_str()) {
+                        return;
+                    }
+                    guard.segments = segments.clone();
                 }
-                guard.segments = segments;
+                info!(
+                    tag = "sponsorblock",
+                    "Applied {} segment(s) for {video_id} in guild {guild_id}.",
+                    segments.len()
+                );
+                if !segments.is_empty() {
+                    sessions.send(
+                        &session_id,
+                        json!({
+                            "op": "event",
+                            "type": "SponsorBlockSegmentsLoadedEvent",
+                            "guildId": guild_id,
+                            "segments": segments.iter().map(|s| s.to_json()).collect::<Vec<_>>(),
+                        }),
+                    );
+                }
             });
         }
 
         if let Some(segment) = due {
-            self.restart_at(segment.end.max(0) as u64).await?;
+            info!(
+                tag = "sponsorblock",
+                "Skipping {} segment {}ms-{}ms in guild {}.",
+                segment.category,
+                segment.start,
+                segment.end,
+                self.guild_id
+            );
+            match self.restart_at(segment.end.max(0) as u64).await {
+                Ok(()) => {
+                    self.context.sessions.send(
+                        &self.session_id,
+                        json!({
+                            "op": "event",
+                            "type": "SponsorBlockSegmentSkippedEvent",
+                            "guildId": self.guild_id,
+                            "track": self.track_json(),
+                            "segment": segment.to_json(),
+                        }),
+                    );
+                }
+                Err(error) => {
+                    // Let the next tick try this segment again.
+                    state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .last_skipped_uuid = None;
+                    return Err(error);
+                }
+            }
         }
         Ok(())
     }
@@ -608,11 +662,13 @@ impl TrackTask {
             }
         }
     }
+
     async fn play_loop(&mut self) {
         let mut updates = tokio::time::interval(Duration::from_secs(1));
         updates.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         updates.tick().await;
-        let mut sponsor_tick = tokio::time::interval(Duration::from_millis(250));
+        // SponsorBlock needs a finer clock than the 1s player update.
+        let mut sponsor_tick = tokio::time::interval(Duration::from_millis(100));
         sponsor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         sponsor_tick.tick().await;
 

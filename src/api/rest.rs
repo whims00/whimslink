@@ -902,12 +902,9 @@ pub async fn post_sponsorblock(
         .collect::<Option<Vec<_>>>()
         .ok_or_else(invalid)?;
     let mut guard = target.lock().unwrap_or_else(|e| e.into_inner());
-    guard.segments = segments;
-    guard.fetch_key = Some(MANUAL_SEGMENTS_KEY.to_string());
+    guard.set_segments(segments);
     Ok(Json(guard.to_json()))
 }
-
-const MANUAL_SEGMENTS_KEY: &str = "manual";
 
 pub async fn delete_sponsorblock(
     State(state): State<Arc<AppState>>,
