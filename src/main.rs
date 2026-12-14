@@ -3,6 +3,7 @@ mod api;
 mod cache;
 mod config;
 mod logger;
+mod lyrics;
 mod metrics;
 mod network;
 mod playback;
@@ -34,6 +35,7 @@ pub struct AppState {
     pub started_at: Instant,
     pub sources: sources::ExtraSources,
     pub sponsorblock: sponsorblock::SponsorBlock,
+    pub lyrics: lyrics::Subscriptions,
 }
 
 #[tokio::main]
@@ -247,6 +249,7 @@ async fn main() {
         started_at: Instant::now(),
         sources: extra_sources,
         sponsorblock,
+        lyrics: lyrics::Subscriptions::default(),
     });
 
     if state.config.audio.enabled {

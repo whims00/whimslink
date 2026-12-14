@@ -29,6 +29,11 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .post(rest::post_sponsorblock)
                 .delete(rest::delete_sponsorblock),
         )
+        .route("/v4/loadlyrics", get(rest::load_lyrics))
+        .route(
+            "/v4/sessions/:session_id/players/:guild_id/lyrics/subscribe",
+            post(rest::subscribe_lyrics).delete(rest::unsubscribe_lyrics),
+        )
         .route("/v4/decodetrack", get(rest::decode_track))
         .route("/v4/decodetracks", post(rest::decode_tracks))
         .route(

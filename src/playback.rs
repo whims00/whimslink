@@ -46,6 +46,7 @@ pub struct PlaybackContext {
     pub players: Arc<Players>,
     pub audio: AudioConfig,
     pub sponsorblock: crate::sponsorblock::SponsorBlock,
+    pub lyrics: crate::lyrics::Subscriptions,
     pub sources: crate::sources::ExtraSources,
 }
 
@@ -240,6 +241,9 @@ async fn run_guild(
                                 guild_tx: tx.clone(),
                                 rx: track_rx,
                                 track: track.clone(),
+                                lyrics_slot: Arc::new(Mutex::new(LyricsSlot::Idle)),
+                                lyrics_announced: false,
+                                lyrics_index: None,
                                 voice,
                                 shared: shared.clone(),
                                 base_ms: start_ms,
@@ -330,6 +334,18 @@ struct TrackTask {
     pipeline: Option<Pipeline>,
     next_deadline: Instant,
     ended: bool,
+}
+
+/// Where the lyrics of the current track are.
+enum LyricsSlot {
+    Idle,
+    Loading,
+    Found {
+        synced: bool,
+        lines: Vec<crate::lyrics::Line>,
+    },
+    Missing,
+}
 }
 
 async fn run_track(mut task: TrackTask) {
@@ -455,6 +471,91 @@ impl TrackTask {
         Ok(())
     }
 
+    /// Sends lyrics events to a player that subscribed: the lyrics once they
+    /// are found, then one event each time a new line starts.
+    fn lyrics_tick(&mut self) {
+        if !self.context.lyrics.is_subscribed(&self.key) {
+            // Subscribing again later announces the lyrics again.
+            self.lyrics_announced = false;
+            self.lyrics_index = None;
+            return;
+        }
+        let position = self.position();
+        let slot = self.lyrics_slot.clone();
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        match &*guard {
+            LyricsSlot::Idle => {
+                *guard = LyricsSlot::Loading;
+                let query = crate::lyrics::Query::from_track(&self.track);
+                let slot = self.lyrics_slot.clone();
+                tokio::spawn(async move {
+                    let result = crate::lyrics::load(&query).await;
+                    let next = match crate::lyrics::lines_from_result(&result) {
+                        Some((synced, lines)) if !lines.is_empty() => {
+                            LyricsSlot::Found { synced, lines }
+                        }
+                        _ => LyricsSlot::Missing,
+                    };
+                    *slot.lock().unwrap_or_else(|e| e.into_inner()) = next;
+                });
+            }
+            LyricsSlot::Loading => {}
+            LyricsSlot::Missing => {
+                if !self.lyrics_announced {
+                    self.lyrics_announced = true;
+                    self.context.sessions.send(
+                        &self.session_id,
+                        json!({"op": "event", "type": "LyricsNotFoundEvent", "guildId": self.guild_id}),
+                    );
+                }
+            }
+            LyricsSlot::Found { synced, lines } => {
+                if !self.lyrics_announced {
+                    self.lyrics_announced = true;
+                    self.lyrics_index = None;
+                    self.context.sessions.send(
+                        &self.session_id,
+                        json!({
+                            "op": "event",
+                            "type": "LyricsFoundEvent",
+                            "guildId": self.guild_id,
+                            "lyrics": {
+                                "sourceName": self.track.source_name,
+                                "provider": crate::lyrics::PROVIDER,
+                                "synced": synced,
+                                "text": lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n"),
+                                "lines": lines.iter().map(crate::lyrics::playback_line).collect::<Vec<_>>(),
+                                "plugin": {},
+                            }
+                        }),
+                    );
+                }
+                if *synced && !self.paused {
+                    let index = crate::lyrics::line_at(lines, position);
+                    if index != self.lyrics_index {
+                        if let Some(current) = index {
+                            let skipped = self
+                                .lyrics_index
+                                .is_some_and(|previous| current > previous + 1);
+                            self.context.sessions.send(
+                                &self.session_id,
+                                json!({
+                                    "op": "event",
+                                    "type": "LyricsLineEvent",
+                                    "guildId": self.guild_id,
+                                    "lineIndex": current,
+                                    "line": crate::lyrics::playback_line(&lines[current]),
+                                    "skipped": skipped,
+                                    "activeLineIndices": [current],
+                                }),
+                            );
+                        }
+                        self.lyrics_index = index;
+                    }
+                }
+            }
+        }
+    }
     async fn play_loop(&mut self) {
         let mut updates = tokio::time::interval(Duration::from_secs(1));
         updates.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -472,6 +573,7 @@ impl TrackTask {
                         self.notify_ended();
                         break;
                     }
+                    self.lyrics_tick();
                 }
                 command = self.rx.recv() => {
                     let Some(command) = command else {

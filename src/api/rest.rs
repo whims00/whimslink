@@ -321,6 +321,7 @@ pub async fn update_player(
         players: state.players.clone(),
         audio: state.config.audio.clone(),
         sponsorblock: state.sponsorblock.clone(),
+        lyrics: state.lyrics.clone(),
         sources: state.sources.clone(),
     };
     state.playback.update(
@@ -387,6 +388,9 @@ pub async fn destroy_player(
     state
         .sponsorblock
         .remove(&players::key(&session_id, &guild_id));
+    state
+        .lyrics
+        .unsubscribe(&players::key(&session_id, &guild_id));
     state.voice.remove_guild_for_session(&guild_id, &session_id);
     StatusCode::NO_CONTENT
 }
@@ -885,6 +889,103 @@ pub async fn delete_sponsorblock(
     let path = format!("/v4/sessions/{session_id}/players/{guild_id}/sponsorblock");
     let target = sponsorblock_target(&state, &session_id, &guild_id, &path)?;
     target.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// GET /v4/loadlyrics?encodedTrack=...&lang=...&source=...&type=...
+pub async fn load_lyrics(
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    const PATH: &str = "/v4/loadlyrics";
+    let encoded = query
+        .get("encodedTrack")
+        .map(|value| value.trim().replace(' ', "+"))
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                "Bad Request",
+                "Missing encodedTrack parameter.",
+                PATH,
+            )
+        })?;
+    let track = Track::decode(&encoded).map_err(|error| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "Bad Request",
+            &format!("Invalid encoded track: {error}"),
+            PATH,
+        )
+    })?;
+    if let Some(source) = query
+        .get("source")
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        if source != crate::lyrics::PROVIDER {
+            return Ok(Json(json!({
+                "loadType": "error",
+                "data": {"message": format!("Lyrics source '{source}' is not available."), "severity": "common"}
+            })));
+        }
+    }
+    // WhimsLink has lyrics, not video captions.
+    if matches!(
+        query.get("type").map(|t| t.to_lowercase()).as_deref(),
+        Some("onlycaptions" | "captions")
+    ) {
+        return Ok(Json(json!({"loadType": "empty", "data": {}})));
+    }
+    Ok(Json(
+        crate::lyrics::load(&crate::lyrics::Query::from_track(&track)).await,
+    ))
+}
+
+fn lyrics_target(
+    state: &AppState,
+    session_id: &str,
+    guild_id: &str,
+    path: &str,
+) -> Result<String, ApiError> {
+    if guild_id.len() < 17 || guild_id.len() > 20 || !guild_id.chars().all(|c| c.is_ascii_digit()) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Bad Request",
+            "Invalid path parameters",
+            path,
+        ));
+    }
+    let key = players::key(session_id, guild_id);
+    if state.players.get(&key).is_none() {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "Not Found",
+            "Player not found",
+            path,
+        ));
+    }
+    Ok(key)
+}
+
+/// POST /v4/sessions/{sessionId}/players/{guildId}/lyrics/subscribe
+pub async fn subscribe_lyrics(
+    State(state): State<Arc<AppState>>,
+    Path((session_id, guild_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let path = format!("/v4/sessions/{session_id}/players/{guild_id}/lyrics/subscribe");
+    let key = lyrics_target(&state, &session_id, &guild_id, &path)?;
+    state.lyrics.subscribe(&key);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// DELETE /v4/sessions/{sessionId}/players/{guildId}/lyrics/subscribe
+pub async fn unsubscribe_lyrics(
+    State(state): State<Arc<AppState>>,
+    Path((session_id, guild_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let path = format!("/v4/sessions/{session_id}/players/{guild_id}/lyrics/subscribe");
+    let key = lyrics_target(&state, &session_id, &guild_id, &path)?;
+    state.lyrics.unsubscribe(&key);
     Ok(StatusCode::NO_CONTENT)
 }
 
