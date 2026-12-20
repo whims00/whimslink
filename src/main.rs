@@ -35,7 +35,25 @@ pub struct AppState {
     pub started_at: Instant,
     pub sources: sources::ExtraSources,
     pub sponsorblock: sponsorblock::SponsorBlock,
-    pub lyrics: lyrics::Subscriptions,
+    pub lyrics: lyrics::Lyrics,
+}
+
+/// When a session is gone for good (its socket closed without resuming, or the
+/// resume window ran out) everything it owns is released here.
+pub(crate) fn install_session_cleanup(state: &Arc<AppState>) {
+    let weak = Arc::downgrade(state);
+    state
+        .sessions
+        .set_cleanup(Arc::new(move |session_id: &str| {
+            let Some(state) = weak.upgrade() else { return };
+            let players = state.players.remove_session(session_id);
+            let voice = state.voice.remove_lavalink_session(session_id);
+            state.playback.remove_session(session_id);
+            info!(
+                tag = "ws",
+                "Released session {session_id}: {players} player(s), {voice} voice connection(s)."
+            );
+        }));
 }
 
 #[tokio::main]
@@ -235,6 +253,7 @@ async fn main() {
     let sponsorblock = sponsorblock::SponsorBlock::new(config.sponsorblock.clone());
     let voice = voice::VoiceManager::default();
     let playback = playback::PlaybackManager::default();
+    let lyrics = lyrics::Lyrics::new(&config.lyrics.providers);
     let state = Arc::new(AppState {
         config,
         spotify,
@@ -249,8 +268,9 @@ async fn main() {
         started_at: Instant::now(),
         sources: extra_sources,
         sponsorblock,
-        lyrics: lyrics::Subscriptions::default(),
+        lyrics,
     });
+    install_session_cleanup(&state);
 
     if state.config.audio.enabled {
         for warning in playback::check_tools(&state.config.audio).await {

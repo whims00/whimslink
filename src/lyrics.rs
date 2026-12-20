@@ -15,7 +15,22 @@ use std::{
 };
 use tracing::{debug, warn};
 
+mod deezer;
+mod genius;
+mod musixmatch;
+
 pub const PROVIDER: &str = "lrclib";
+pub const PROVIDER_MUSIXMATCH: &str = "musixmatch";
+pub const PROVIDER_DEEZER: &str = "deezer";
+pub const PROVIDER_GENIUS: &str = "genius";
+
+/// Every provider that exists, in the order they are tried by default.
+pub const ALL_PROVIDERS: [&str; 4] = [
+    PROVIDER,
+    PROVIDER_MUSIXMATCH,
+    PROVIDER_DEEZER,
+    PROVIDER_GENIUS,
+];
 const SEPARATORS: [&str; 3] = [" - ", " \u{2013} ", " \u{2014} "];
 
 fn re(cell: &'static OnceLock<Vec<Regex>>, patterns: &[&str]) -> &'static [Regex] {
@@ -243,6 +258,8 @@ pub struct Query {
     pub title: String,
     pub author: String,
     pub length_ms: i64,
+    pub identifier: Option<String>,
+    pub source_name: String,
 }
 
 impl Query {
@@ -251,6 +268,8 @@ impl Query {
             title: track.title.clone(),
             author: track.author.clone(),
             length_ms: track.length,
+            identifier: Some(track.identifier.clone()).filter(|id| !id.is_empty()),
+            source_name: track.source_name.clone(),
         }
     }
 }
@@ -280,7 +299,7 @@ fn encode(value: &str) -> String {
 }
 
 /// Looks lyrics up on LRCLIB: an exact lookup first, then a search.
-pub async fn load(query: &Query) -> Value {
+async fn lrclib_load(query: &Query) -> Value {
     let (parsed_artist, parsed_title) = parse_track_query(&query.title);
     let (artist, title) = match parsed_artist {
         Some(artist) => (artist, parsed_title),
@@ -370,13 +389,101 @@ pub fn line_at(lines: &[Line], position_ms: u64) -> Option<usize> {
     lines.iter().rposition(|line| line.time <= position_ms)
 }
 
-/// Which players want live lyric events.
-#[derive(Clone, Default)]
-pub struct Subscriptions {
+/// Picks the result to return while providers are tried one after another:
+/// the first synced lyrics win at once, otherwise the first plain lyrics, and a
+/// provider error is only reported when nothing else was found.
+#[derive(Default)]
+struct Selector {
+    plain: Option<Value>,
+    error: Option<Value>,
+}
+
+impl Selector {
+    /// Returns `Some` when this result settles the lookup.
+    fn offer(&mut self, result: Value) -> Option<Value> {
+        match result["loadType"].as_str() {
+            Some("lyrics") if result["data"]["synced"].as_bool() == Some(true) => Some(result),
+            Some("lyrics") => {
+                self.plain.get_or_insert(result);
+                None
+            }
+            Some("error") => {
+                self.error = Some(result);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn finish(self) -> Value {
+        self.plain
+            .or(self.error)
+            .unwrap_or_else(|| json!({"loadType": "empty", "data": {}}))
+    }
+}
+
+async fn run_provider(name: &str, query: &Query) -> Value {
+    match name {
+        PROVIDER => lrclib_load(query).await,
+        PROVIDER_MUSIXMATCH => musixmatch::load(query).await,
+        PROVIDER_DEEZER => deezer::load(query).await,
+        PROVIDER_GENIUS => genius::load(query).await,
+        other => {
+            json!({"loadType": "error", "data": {"message": format!("Lyrics source '{other}' is not available."), "severity": "common"}})
+        }
+    }
+}
+
+/// Lyrics lookups and which players want live lyric events.
+#[derive(Clone)]
+pub struct Lyrics {
+    providers: Arc<Vec<String>>,
     inner: Arc<Mutex<HashMap<String, bool>>>,
 }
 
-impl Subscriptions {
+impl Lyrics {
+    /// `providers` is the order to try them in. Unknown names are ignored.
+    pub fn new(providers: &[String]) -> Self {
+        let mut list: Vec<String> = Vec::new();
+        for name in providers {
+            let name = name.trim().to_lowercase();
+            if ALL_PROVIDERS.contains(&name.as_str()) && !list.contains(&name) {
+                list.push(name);
+            } else if !ALL_PROVIDERS.contains(&name.as_str()) {
+                warn!(tag = "lyrics", "Ignoring unknown lyrics provider '{name}'.");
+            }
+        }
+        Self {
+            providers: Arc::new(list),
+            inner: Arc::default(),
+        }
+    }
+
+    pub fn providers(&self) -> &[String] {
+        &self.providers
+    }
+
+    /// Finds lyrics. With `source` only that provider is asked, otherwise all
+    /// of them in turn until one has synced lyrics.
+    pub async fn load(&self, query: &Query, source: Option<&str>) -> Value {
+        if let Some(name) = source
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            if !self.providers.contains(&name) {
+                return json!({"loadType": "error", "data": {"message": format!("Lyrics source '{name}' is not available."), "severity": "common"}});
+            }
+            return run_provider(&name, query).await;
+        }
+        let mut selector = Selector::default();
+        for name in self.providers.iter() {
+            if let Some(done) = selector.offer(run_provider(name, query).await) {
+                return done;
+            }
+        }
+        selector.finish()
+    }
+
     pub fn subscribe(&self, key: &str) {
         self.inner
             .lock()
@@ -550,9 +657,77 @@ mod tests {
         assert_eq!(playback_line(&lines[0])["timestamp"], 1_000);
     }
 
+    fn fake_result(provider: &str, synced: bool) -> Value {
+        json!({"loadType": "lyrics", "data": {"provider": provider, "synced": synced, "lines": []}})
+    }
+
+    #[test]
+    fn the_first_synced_result_wins_immediately() {
+        let mut selector = Selector::default();
+        assert!(selector.offer(fake_result("a", false)).is_none());
+        assert!(selector
+            .offer(json!({"loadType": "empty", "data": {}}))
+            .is_none());
+        let done = selector
+            .offer(fake_result("b", true))
+            .expect("synced settles it");
+        assert_eq!(done["data"]["provider"], "b");
+    }
+
+    #[test]
+    fn without_synced_lyrics_the_first_plain_ones_are_used() {
+        let mut selector = Selector::default();
+        assert!(selector.offer(fake_result("first", false)).is_none());
+        assert!(selector.offer(fake_result("second", false)).is_none());
+        assert_eq!(selector.finish()["data"]["provider"], "first");
+    }
+
+    #[test]
+    fn an_error_only_shows_when_nothing_else_was_found() {
+        let error = json!({"loadType": "error", "data": {"message": "boom"}});
+        let mut selector = Selector::default();
+        selector.offer(error.clone());
+        assert_eq!(selector.finish()["loadType"], "error");
+        let mut selector = Selector::default();
+        selector.offer(error);
+        selector.offer(fake_result("p", false));
+        assert_eq!(selector.finish()["loadType"], "lyrics");
+        assert_eq!(Selector::default().finish()["loadType"], "empty");
+    }
+
+    #[test]
+    fn provider_lists_are_normalised() {
+        let lyrics = Lyrics::new(&[
+            "Genius".into(),
+            "bogus".into(),
+            "genius".into(),
+            " LRCLIB ".into(),
+        ]);
+        assert_eq!(lyrics.providers(), ["genius", "lrclib"]);
+        assert_eq!(Lyrics::new(&[]).providers().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn asking_for_a_provider_that_is_off_is_an_error() {
+        let lyrics = Lyrics::new(&["lrclib".into()]);
+        let query = Query {
+            title: "t".into(),
+            author: "a".into(),
+            length_ms: 0,
+            identifier: None,
+            source_name: "x".into(),
+        };
+        let result = lyrics.load(&query, Some("musixmatch")).await;
+        assert_eq!(result["loadType"], "error");
+        assert!(result["data"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("musixmatch"));
+    }
+
     #[test]
     fn subscriptions_toggle_per_player() {
-        let subs = Subscriptions::default();
+        let subs = Lyrics::new(&[]);
         assert!(!subs.is_subscribed("a"));
         subs.subscribe("a");
         assert!(subs.is_subscribed("a"));
