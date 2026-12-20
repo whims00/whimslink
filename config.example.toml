@@ -1,17 +1,11 @@
 # whimslink/config.example.toml
+# whimslink/config.example.toml
 # Copy to config.toml and edit. WHIMSLINK_* and documented source env vars override these values.
-# At startup, new template settings are added without replacing your values;
-# settings removed from this template are kept as comments at the end.
 
 [server]
 host = "0.0.0.0"
 port = 2333
 password = "change-me-to-something-long"
-# Host/IP shown in the startup links (http://<public_host>:<port>). Leave
-# empty to auto-detect the VPS's public address; set this on NAT/Pterodactyl
-# hosts where the container's own address is private and unreachable from
-# outside. Env override: WHIMSLINK_PUBLIC_HOST.
-public_host = ""
 
 [sources.youtube]
 enabled = true
@@ -33,7 +27,6 @@ enabled = true
 enabled = true
 
 [sources.spotify]
-enabled = false
 country = "AU"
 # Both client credentials are OPTIONAL. When both are set, official Spotify
 # client-credentials auth is tried first. Otherwise WhimsLink uses native
@@ -99,11 +92,19 @@ disk_path = "whimslink-cache.json"
 flush_interval_seconds = 60
 
 [logging]
-# Levels: trace, debug, info, warn, error, off
 level = "info"
-# Logs are plain lines by default (safe on Pterodactyl/VPS panels). On a real
-# local terminal you can opt into collapsing repeats + progress bars with the
-# env var WHIMSLINK_INTERACTIVE_LOGS=1 — don't set it inside a panel.
+
+# Crossfade: blend the end of a track into the start of the next one. The
+# client has to send the upcoming track ahead of time as `nextTrack` in the
+# player update, and can turn crossfade on per player with
+# `crossfade: { enabled, duration, curve }`. These are the defaults.
+# Blended tracks are re-encoded for the length of the fade, the rest of the
+# track plays untouched again.
+[crossfade]
+enabled = false
+duration_ms = 5000
+# "sinusoidal" (steady loudness) or "linear"
+curve = "sinusoidal"
 
 # Lyrics for /v4/loadlyrics and the lyrics subscription events. Providers are
 # tried in this order and the first one with synced (timestamped) lyrics wins;
@@ -136,12 +137,5 @@ ytdlp_path = "yt-dlp"
 bitrate_kbps = 128
 # How long to wait for the first Opus frame before reporting a failed load.
 start_timeout_seconds = 20
-# Maximum process-spawning audio pipelines (ffmpeg/yt-dlp trees) at once.
-# NativeOpus passthrough streams (no ffmpeg) are not counted here.
-# Players beyond this wait for a free slot instead of failing with
-# "Resource temporarily unavailable" once the OS process limit is hit.
-# Raise it for large nodes (and raise the OS per-user process limit to
-# match); 0 disables the limit.
-max_concurrent_streams = 128
 # Extra arguments inserted before the URL passed to yt-dlp.
 ytdlp_args = []

@@ -13,6 +13,8 @@
 // are passed straight to ffmpeg.
 
 use crate::sources::common::StreamSpec;
+
+pub mod crossfade;
 use crate::{
     config::AudioConfig,
     players::{self, Players},
@@ -26,15 +28,15 @@ use std::{
     process::Stdio,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::{Child, Command},
-    sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore},
-    time::{sleep, timeout},
+    sync::{mpsc, oneshot},
+    time::timeout,
 };
 use tracing::{info, warn};
 
@@ -56,6 +58,9 @@ pub struct PlaybackRequest {
     /// The client's own `encoded` string and `userData` for that track.
     pub encoded: Option<String>,
     pub user_data: Value,
+    /// The track queued to play next and the crossfade settings in effect.
+    pub next: Option<crate::players::NextSlot>,
+    pub crossfade: crossfade::Settings,
     /// True only when this request itself carried a track to play. Updates
     /// without one (loop, queue edits, volume, pause...) must never swap or
     /// restart the track that is already playing.
@@ -135,7 +140,10 @@ impl PlaybackManager {
     }
 
     pub fn len(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 }
 
@@ -143,6 +151,8 @@ impl PlaybackManager {
 enum GuildCommand {
     Reconcile(Box<PlaybackRequest>),
     TrackEnded(u64),
+    /// A crossfade moved the task on to the next track.
+    TrackChanged { generation: u64, encoded: String },
     Shutdown,
 }
 
@@ -214,6 +224,10 @@ async fn run_guild(
                             if was_paused != request.paused {
                                 let _ = active.tx.send(TrackCommand::SetPaused(request.paused));
                             }
+                            let _ = active.tx.send(TrackCommand::Configure {
+                                next: request.next.clone(),
+                                crossfade: request.crossfade,
+                            });
                             let old_volume = active.shared.volume.load(Ordering::Relaxed);
                             if old_volume != request.volume {
                                 let _ = active.tx.send(TrackCommand::SetVolume(request.volume));
@@ -230,7 +244,7 @@ async fn run_guild(
                             let Some(voice) = voice.clone() else {
                                 warn!(
                                     tag = "player",
-                                    "Cannot play in guild {guild_id}: no voice credentials yet. The client must send voice {{token, sessionId, endpoint}} (on VOICE_SERVER_UPDATE, and again after reconnecting with a new session if the bot never left the channel)."
+                                    "Cannot play in guild {guild_id}: no voice credentials yet."
                                 );
                                 continue;
                             };
@@ -266,6 +280,11 @@ async fn run_guild(
                                 lyrics_slot: Arc::new(Mutex::new(LyricsSlot::Idle)),
                                 lyrics_announced: false,
                                 lyrics_index: None,
+                                next: request.next.clone(),
+                                crossfade: request.crossfade,
+                                swap_is_crossfade: false,
+                                crossfade_attempted: false,
+                                fade_restore_at: None,
                                 voice,
                                 shared: shared.clone(),
                                 base_ms: start_ms,
@@ -288,18 +307,17 @@ async fn run_guild(
                     }
                 }
             }
+            GuildCommand::TrackChanged { generation, encoded } => {
+                if let Some(current) = current.as_mut().filter(|current| current.generation == generation) {
+                    current.encoded = encoded;
+                }
+            }
             GuildCommand::TrackEnded(generation) => {
                 if current
                     .as_ref()
                     .is_some_and(|current| current.generation == generation)
                 {
                     current = None;
-                    // Report no track (position 0) from here on, like Lavalink,
-                    // so clients polling player state can advance their queue
-                    // instead of seeing the finished track forever. The
-                    // generation check keeps a fast next-track update safe:
-                    // a replacement bumps the generation first.
-                    context.players.clear_track(&key);
                 }
             }
             GuildCommand::Shutdown => {
@@ -330,6 +348,11 @@ async fn stop_current(current: &mut Option<CurrentTrack>, reason: &'static str) 
 enum TrackCommand {
     SetPaused(bool),
     SetVolume(u64),
+    /// The queued next track and crossfade settings, sent with every update.
+    Configure {
+        next: Option<crate::players::NextSlot>,
+        crossfade: crossfade::Settings,
+    },
     Seek(u64),
     Stop {
         reason: &'static str,
@@ -369,32 +392,45 @@ struct TrackTask {
     lyrics_slot: Arc<Mutex<LyricsSlot>>,
     lyrics_announced: bool,
     lyrics_index: Option<usize>,
+    /// The queued next track, and crossfade state for the current one.
+    next: Option<crate::players::NextSlot>,
+    crossfade: crossfade::Settings,
+    /// The swap in flight (or waiting) is a crossfade, not a volume change.
+    swap_is_crossfade: bool,
+    /// A crossfade was already tried for this track.
+    crossfade_attempted: bool,
+    /// After a fade, go back to the untouched stream once position passes this.
+    fade_restore_at: Option<u64>,
 }
 
 /// Where the lyrics of the current track are.
 enum LyricsSlot {
     Idle,
     Loading,
-    Found {
-        synced: bool,
-        provider: String,
-        lines: Vec<crate::lyrics::Line>,
-    },
+    Found { synced: bool, provider: String, lines: Vec<crate::lyrics::Line> },
     Missing,
 }
 
 /// How far ahead of the playhead a replacement pipeline starts. It only sets
 /// how much the new stream has to skip to line up, playback never waits on it.
 const SWAP_LEAD_MS: u64 = 3_000;
+/// How long before a fade starts the blended stream is built.
+const CROSSFADE_PREP_MS: u64 = 10_000;
+/// After the fade, the blended stream plays this much longer before the
+/// untouched one takes over again.
+const CROSSFADE_RESTORE_MARGIN_MS: u64 = 1_500;
 
 struct SwapResult {
     id: u64,
     target_ms: u64,
     result: Result<Pipeline, String>,
+    /// Set for a crossfade: the track that takes over when it switches.
+    handover: Option<(crate::players::NextSlot, u64)>,
 }
 
 struct Swap {
     pipeline: Pipeline,
+    handover: Option<(crate::players::NextSlot, u64)>,
     /// Where in the track the new pipeline's first packet is.
     target_ms: u64,
     /// How far the new pipeline has been advanced so far.
@@ -413,7 +449,9 @@ async fn run_track(mut task: TrackTask) {
             }
             warn!(
                 tag = "player",
-                "Could not play \"{}\" in guild {}: {error}.", task.track.title, task.guild_id
+                "Could not play \"{}\" in guild {}: {error}.",
+                task.track.title,
+                task.guild_id
             );
             task.emit_exception(&error);
             task.emit_end("loadFailed");
@@ -460,7 +498,9 @@ impl TrackTask {
         );
         info!(
             tag = "player",
-            "Playing \"{}\" in guild {}.", self.track.title, self.guild_id
+            "Playing \"{}\" in guild {}.",
+            self.track.title,
+            self.guild_id
         );
         self.emit_update();
         Ok(())
@@ -509,13 +549,9 @@ impl TrackTask {
             let guild_id = self.guild_id.clone();
             let video_id = video_id.clone();
             tokio::spawn(async move {
-                let segments = crate::sponsorblock::fetch_segments(
-                    &api,
-                    &video_id,
-                    &categories,
-                    &action_types,
-                )
-                .await;
+                let segments =
+                    crate::sponsorblock::fetch_segments(&api, &video_id, &categories, &action_types)
+                        .await;
                 {
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                     // A new track or new settings arrived while this was running.
@@ -598,16 +634,9 @@ impl TrackTask {
                 let lyrics = self.context.lyrics.clone();
                 tokio::spawn(async move {
                     let result = lyrics.load(&query, None).await;
-                    let provider = result["data"]["provider"]
-                        .as_str()
-                        .unwrap_or("unknown")
-                        .to_string();
+                    let provider = result["data"]["provider"].as_str().unwrap_or("unknown").to_string();
                     let next = match crate::lyrics::lines_from_result(&result) {
-                        Some((synced, lines)) if !lines.is_empty() => LyricsSlot::Found {
-                            synced,
-                            provider,
-                            lines,
-                        },
+                        Some((synced, lines)) if !lines.is_empty() => LyricsSlot::Found { synced, provider, lines },
                         _ => LyricsSlot::Missing,
                     };
                     *slot.lock().unwrap_or_else(|e| e.into_inner()) = next;
@@ -623,11 +652,7 @@ impl TrackTask {
                     );
                 }
             }
-            LyricsSlot::Found {
-                synced,
-                provider,
-                lines,
-            } => {
+            LyricsSlot::Found { synced, provider, lines } => {
                 if !self.lyrics_announced {
                     self.lyrics_announced = true;
                     self.lyrics_index = None;
@@ -652,9 +677,7 @@ impl TrackTask {
                     let index = crate::lyrics::line_at(lines, position);
                     if index != self.lyrics_index {
                         if let Some(current) = index {
-                            let skipped = self
-                                .lyrics_index
-                                .is_some_and(|previous| current > previous + 1);
+                            let skipped = self.lyrics_index.is_some_and(|previous| current > previous + 1);
                             self.context.sessions.send(
                                 &self.session_id,
                                 json!({
@@ -689,11 +712,10 @@ impl TrackTask {
                 _ = sponsor_tick.tick() => {
                     if let Err(error) = self.sponsorblock_tick().await {
                         self.fail(error);
-                        self.finish_pipeline().await;
-                        self.notify_ended();
                         break;
                     }
                     self.lyrics_tick();
+                    self.crossfade_tick();
                 }
                 command = self.rx.recv() => {
                     let Some(command) = command else {
@@ -702,6 +724,19 @@ impl TrackTask {
                     };
                     match command {
                         TrackCommand::SetPaused(paused) => self.set_paused(paused),
+                        TrackCommand::Configure { next, crossfade } => {
+                            let next_changed = next.as_ref().map(|n| &n.encoded) != self.next.as_ref().map(|n| &n.encoded);
+                            let settings_changed = crossfade != self.crossfade;
+                            self.next = next;
+                            self.crossfade = crossfade;
+                            if next_changed || settings_changed {
+                                // What the blend was built from is out of date.
+                                if self.swap_is_crossfade {
+                                    self.cancel_swap();
+                                }
+                                self.crossfade_attempted = false;
+                            }
+                        }
                         TrackCommand::SetVolume(volume) => {
                             if volume != self.volume {
                                 self.volume = volume;
@@ -713,8 +748,6 @@ impl TrackTask {
                         TrackCommand::Seek(position) => {
                             if let Err(error) = self.restart_at(position).await {
                                 self.fail(error);
-                                self.finish_pipeline().await;
-                                self.notify_ended();
                                 break;
                             }
                         }
@@ -747,6 +780,8 @@ impl TrackTask {
                         // The old stream ran out while its replacement is on the way.
                         Some(AudioEvent::End(_)) | None if self.swap_inflight || self.swap_pending.is_some() => {
                             self.finish_pipeline().await;
+                            // Nothing is playing any more, so a ready replacement goes now.
+                            self.try_swap().await;
                         }
                         Some(AudioEvent::End(error)) => {
                             let detail = self
@@ -914,7 +949,8 @@ impl TrackTask {
     fn fail(&mut self, error: String) {
         warn!(
             tag = "player",
-            "Playback failed in guild {}: {error}.", self.guild_id
+            "Playback failed in guild {}: {error}.",
+            self.guild_id
         );
         self.emit_exception(&error);
         self.emit_end("loadFailed");
@@ -939,14 +975,24 @@ impl TrackTask {
         self.swap_id += 1;
         self.swap_inflight = false;
         self.swap_pending = None;
+        self.swap_is_crossfade = false;
     }
 
     /// Starts a replacement pipeline a little ahead of the playhead, with the
     /// current volume. Nothing changes for the listener until it is ready.
     fn begin_swap(&mut self) {
+        // A blend in progress was built with the old volume, so build it again.
+        if self.swap_is_crossfade {
+            self.crossfade_attempted = false;
+        }
         self.cancel_swap();
         let id = self.swap_id;
-        let target_ms = self.position() + SWAP_LEAD_MS;
+        let mut target_ms = self.position() + SWAP_LEAD_MS;
+        // Near the end of a track the replacement must still have audio left.
+        if self.track.length > 0 && self.track.length != crate::sources::track::STREAM_LENGTH {
+            let last_start = (self.track.length as u64).saturating_sub(300);
+            target_ms = target_ms.min(last_start).max(self.position());
+        }
         let context = self.context.clone();
         let track = self.track.clone();
         let volume = self.volume;
@@ -955,21 +1001,69 @@ impl TrackTask {
         tokio::spawn(async move {
             let result = async {
                 let (resolved, stream) = prepare_source(&context, &track).await?;
-                start_pipeline(
-                    &resolved,
-                    target_ms,
+                start_pipeline(&resolved, target_ms, volume, &context.audio, stream.as_ref()).await
+            }
+            .await;
+            let _ = tx.send(SwapResult { id, target_ms, result, handover: None });
+        });
+    }
+
+    /// Starts blending into the queued next track a few seconds before the
+    /// fade is due, so the blended stream is ready when the playhead gets there.
+    fn crossfade_tick(&mut self) {
+        if self.pipeline.is_none() {
+            return;
+        }
+        if let Some(at) = self.fade_restore_at {
+            if self.position() >= at {
+                self.fade_restore_at = None;
+                // The fade is over: swap the re-encoded stream for the untouched one.
+                self.begin_swap();
+            }
+            return;
+        }
+        if self.crossfade_attempted || self.swap_inflight || self.swap_pending.is_some() {
+            return;
+        }
+        let Some(next) = self.next.clone() else { return };
+        let Some(plan) = crossfade::Plan::for_track(self.track.length, &self.crossfade) else { return };
+        let position = self.position();
+        if position >= plan.start_ms || position + CROSSFADE_PREP_MS < plan.start_ms {
+            return;
+        }
+        self.crossfade_attempted = true;
+        self.cancel_swap();
+        self.swap_is_crossfade = true;
+        self.swap_inflight = true;
+        let id = self.swap_id;
+        let context = self.context.clone();
+        let outgoing = self.track.clone();
+        let volume = self.volume;
+        let curve = self.crossfade.curve;
+        let tx = self.swap_tx.clone();
+        info!(
+            tag = "player",
+            "Preparing a {}ms crossfade into \"{}\" in guild {}.",
+            plan.duration_ms,
+            next.track.title,
+            self.guild_id
+        );
+        tokio::spawn(async move {
+            let result = async {
+                let (out_track, out_stream) = prepare_source(&context, &outgoing).await?;
+                let (in_track, in_stream) = prepare_source(&context, &next.track).await?;
+                crossfade::build_pipeline(
+                    crossfade::Leg { track: &out_track, seek_ms: plan.start_ms, stream: out_stream.as_ref() },
+                    crossfade::Leg { track: &in_track, seek_ms: 0, stream: in_stream.as_ref() },
+                    &plan,
                     volume,
+                    curve,
                     &context.audio,
-                    stream.as_ref(),
                 )
                 .await
             }
             .await;
-            let _ = tx.send(SwapResult {
-                id,
-                target_ms,
-                result,
-            });
+            let _ = tx.send(SwapResult { id, target_ms: plan.start_ms, result, handover: Some((next, plan.duration_ms)) });
         });
     }
 
@@ -983,15 +1077,30 @@ impl TrackTask {
             Ok(pipeline) => {
                 self.swap_pending = Some(Swap {
                     pipeline,
+                    handover: swap.handover,
                     target_ms: swap.target_ms,
                     aligned_ms: swap.target_ms,
                 });
                 self.try_swap().await;
             }
+            Err(error) if swap.handover.is_some() => {
+                // The next track could not be prepared, so nothing switches and
+                // the current track simply ends as usual.
+                self.swap_is_crossfade = false;
+                warn!(
+                    tag = "player",
+                    "Crossfade in guild {} was skipped: {error}",
+                    self.guild_id
+                );
+                if self.pipeline.is_none() {
+                    self.fail(error);
+                }
+            }
             Err(error) => {
                 warn!(
                     tag = "player",
-                    "Could not apply the new volume in guild {}: {error}", self.guild_id
+                    "Could not apply the new volume in guild {}: {error}",
+                    self.guild_id
                 );
                 if self.pipeline.is_none() {
                     self.fail(error);
@@ -1018,12 +1127,23 @@ impl TrackTask {
         let Some(swap) = self.swap_pending.take() else {
             return;
         };
-        self.base_ms = swap.aligned_ms;
+        let was_crossfade = self.swap_is_crossfade;
+        self.swap_is_crossfade = false;
         self.paused_position = swap.aligned_ms;
         self.started_at = Instant::now();
+        // For a crossfade the blended stream starts at the beginning of the new
+        // track, so its clock restarts from zero.
+        self.base_ms = match &swap.handover {
+            Some(_) => swap.aligned_ms.saturating_sub(swap.target_ms),
+            None => swap.aligned_ms,
+        };
         let old = self.pipeline.replace(swap.pipeline);
         if let Some(mut old) = old {
             old.stop().await;
+        }
+        match swap.handover {
+            Some((next, fade_ms)) if was_crossfade => self.apply_handover(next, fade_ms).await,
+            _ => {}
         }
         self.sync_shared();
         info!(
@@ -1034,8 +1154,54 @@ impl TrackTask {
         );
     }
 
+    /// The blend has started, so the next track is now the current one.
+    async fn apply_handover(&mut self, next: crate::players::NextSlot, fade_ms: u64) {
+        let encoded = next.track.encode();
+        // The guild loop must know the new track before the client hears about
+        // it, or the client's reply to the end event would look like a new track.
+        let _ = self.guild_tx.send(GuildCommand::TrackChanged {
+            generation: self.generation,
+            encoded,
+        });
+        self.emit_end("finished");
+        self.track = next.track;
+        self.client_encoded = next.encoded;
+        self.user_data = next.user_data;
+        self.next = None;
+        self.crossfade_attempted = false;
+        self.fade_restore_at = Some(fade_ms + CROSSFADE_RESTORE_MARGIN_MS);
+        self.lyrics_slot = Arc::new(Mutex::new(LyricsSlot::Idle));
+        self.lyrics_announced = false;
+        self.lyrics_index = None;
+        self.context.sponsorblock.state(&self.key).lock().unwrap_or_else(|e| e.into_inner()).reset_for_track();
+        self.context.players.set_current_track(
+            &self.key,
+            self.track.clone(),
+            self.client_encoded.clone(),
+            self.user_data.clone(),
+        );
+        self.sync_shared();
+        self.context.sessions.send(
+            &self.session_id,
+            json!({
+                "op": "event",
+                "type": "TrackStartEvent",
+                "guildId": self.guild_id,
+                "track": self.track_json(),
+            }),
+        );
+        info!(
+            tag = "player",
+            "Crossfaded into \"{}\" in guild {}.",
+            self.track.title,
+            self.guild_id
+        );
+    }
+
     async fn restart_at(&mut self, position: u64) -> Result<(), String> {
         self.cancel_swap();
+        self.crossfade_attempted = false;
+        self.fade_restore_at = None;
         let (resolved, stream) = self.prepare_source().await?;
         self.finish_pipeline().await;
         let pipeline = start_pipeline(
@@ -1094,10 +1260,9 @@ fn needs_audio_resolution(track: &Track) -> bool {
     // Spotify and Deezer have no playable audio of their own, so the song is
     // found on YouTube.
     matches!(track.source_name.as_str(), "spotify" | "deezer")
-        && !track
-            .uri
-            .as_deref()
-            .is_some_and(|uri| uri.contains("youtube.com") || uri.contains("youtu.be"))
+        && !track.uri.as_deref().is_some_and(|uri| {
+            uri.contains("youtube.com") || uri.contains("youtu.be")
+        })
 }
 
 pub fn now_ms() -> u64 {
@@ -1122,8 +1287,6 @@ struct Pipeline {
     stderr: Arc<Mutex<String>>,
     /// Why the native YouTube downloader gave up, if it did.
     feed_error: Arc<Mutex<String>>,
-    /// Holds this pipeline's concurrency slot until the pipeline is dropped.
-    _slot: Option<OwnedSemaphorePermit>,
 }
 
 /// How audio gets into ffmpeg.
@@ -1186,59 +1349,6 @@ impl Pipeline {
     }
 }
 
-/// Spawns a child process, retrying briefly on EAGAIN/EINTR. Under a burst
-/// of hundreds of simultaneous players the OS process table can be
-/// momentarily full even below the configured stream limit; failing the
-/// track instantly (`Resource temporarily unavailable (os error 35)`) was
-/// the usual result, while a few hundred ms of backoff lets slots free up.
-async fn spawn_with_retry(
-    mut spawn: impl FnMut() -> std::io::Result<Child>,
-    what: &str,
-) -> Result<Child, String> {
-    let mut waited_ms = 0u64;
-    loop {
-        match spawn() {
-            Ok(child) => return Ok(child),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ) && waited_ms < 4_000 =>
-            {
-                let delay = Duration::from_millis((200 << (waited_ms / 1_000)).min(2_000));
-                waited_ms += delay.as_millis() as u64;
-                sleep(delay).await;
-            }
-            Err(error) => return Err(format!("could not start {what}: {error}")),
-        }
-    }
-}
-
-/// Global cap on simultaneously running audio pipelines. Each pipeline is
-/// an ffmpeg process tree (plus yt-dlp for some modes), so an unbounded
-/// number of players exhausts the OS per-user process/thread limit long
-/// before the machine runs out of CPU. Excess players wait here instead of
-/// failing to spawn; a slot is held for the pipeline's whole lifetime.
-static PIPELINE_SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-
-async fn acquire_pipeline_slot(
-    config: &AudioConfig,
-) -> Result<Option<OwnedSemaphorePermit>, String> {
-    let limit = config.max_concurrent_streams;
-    if limit == 0 {
-        return Ok(None);
-    }
-    let limit = limit.clamp(1, 100_000);
-    let semaphore = PIPELINE_SLOTS.get_or_init(|| Arc::new(Semaphore::new(limit)));
-    match timeout(Duration::from_secs(120), semaphore.clone().acquire_owned()).await {
-        Ok(Ok(permit)) => Ok(Some(permit)),
-        Ok(Err(_)) => Err("audio pipeline slots are closed".to_string()),
-        Err(_) => Err(format!(
-            "timed out waiting for a free audio pipeline slot (limit {limit}); the node is at capacity - raise audio.max_concurrent_streams in config.toml or reduce simultaneous players"
-        )),
-    }
-}
-
 async fn spawn_pipeline(
     track: &Track,
     seek_ms: u64,
@@ -1247,27 +1357,21 @@ async fn spawn_pipeline(
     mode: StreamMode,
     stream: Option<&StreamSpec>,
 ) -> Result<Pipeline, String> {
-    let source = track
-        .uri
-        .clone()
-        .filter(|uri| !uri.is_empty())
-        .unwrap_or_else(|| {
-            if track.source_name == "youtube" {
-                format!("https://www.youtube.com/watch?v={}", track.identifier)
-            } else {
-                track.identifier.clone()
-            }
-        });
+    let source = track.uri.clone().filter(|uri| !uri.is_empty()).unwrap_or_else(|| {
+        if track.source_name == "youtube" {
+            format!("https://www.youtube.com/watch?v={}", track.identifier)
+        } else {
+            track.identifier.clone()
+        }
+    });
     let youtube = is_youtube(track, &source);
     let mode = if youtube { mode } else { StreamMode::Direct };
     let pipe_download = mode != StreamMode::Direct;
-    let input = stream
-        .map(|spec| spec.url.clone())
-        .unwrap_or_else(|| source.clone());
+    let input = stream.map(|spec| spec.url.clone()).unwrap_or_else(|| source.clone());
 
     if mode == StreamMode::NativeOpus {
-        let video_id =
-            youtube_video_id(track, &source).ok_or("could not work out the YouTube video id")?;
+        let video_id = youtube_video_id(track, &source)
+            .ok_or("could not work out the YouTube video id")?;
         let feed_error = Arc::new(Mutex::new(String::new()));
         let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(32);
         let (tx, events) = mpsc::channel(32);
@@ -1292,7 +1396,6 @@ async fn spawn_pipeline(
             ytdlp: None,
             stderr: Arc::new(Mutex::new(String::new())),
             feed_error,
-            _slot: None,
         });
     }
 
@@ -1334,9 +1437,7 @@ async fn spawn_pipeline(
             .arg("-ss")
             .arg(format!("{:.3}", seek_ms as f64 / 1000.0));
     }
-    ffmpeg
-        .arg("-i")
-        .arg(if pipe_download { "pipe:0" } else { &input });
+    ffmpeg.arg("-i").arg(if pipe_download { "pipe:0" } else { &input });
     if seek_ms > 0 && pipe_download {
         ffmpeg
             .arg("-ss")
@@ -1375,7 +1476,9 @@ async fn spawn_pipeline(
         .arg("ogg")
         .arg("pipe:1");
 
-    let mut child = spawn_with_retry(|| ffmpeg.spawn(), &config.ffmpeg_path).await?;
+    let mut child = ffmpeg
+        .spawn()
+        .map_err(|error| format!("could not start {}: {error}", config.ffmpeg_path))?;
 
     let feed_error = Arc::new(Mutex::new(String::new()));
     let mut ytdlp = None;
@@ -1403,7 +1506,9 @@ async fn spawn_pipeline(
                 .arg("-o")
                 .arg("-")
                 .arg(&source);
-            let mut download = spawn_with_retry(|| download.spawn(), &config.ytdlp_path).await?;
+            let mut download = download
+                .spawn()
+                .map_err(|error| format!("could not start {}: {error}", config.ytdlp_path))?;
             let mut output = download
                 .stdout
                 .take()
@@ -1417,7 +1522,10 @@ async fn spawn_pipeline(
         StreamMode::Direct | StreamMode::NativeOpus => {}
     }
 
-    let stdout = child.stdout.take().ok_or("ffmpeg did not provide stdout")?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or("ffmpeg did not provide stdout")?;
     let (tx, events) = mpsc::channel(32);
     tokio::spawn(read_ogg_stream_async(stdout, tx));
 
@@ -1438,7 +1546,6 @@ async fn spawn_pipeline(
         ytdlp,
         stderr,
         feed_error,
-        _slot: None,
     })
 }
 
@@ -1451,17 +1558,7 @@ async fn start_pipeline(
     config: &AudioConfig,
     stream: Option<&StreamSpec>,
 ) -> Result<Pipeline, String> {
-    // One slot for the whole attempt chain, including fallbacks: retrying a
-    // failed mode must never consume a second slot or spawn a second tree.
-    // Acquired lazily below, only for modes that actually spawn processes:
-    // NativeOpus passthrough has no ffmpeg tree, so capping it at the
-    // ffmpeg limit would idle hundreds of players for no resource reason.
-    let mut slot: Option<OwnedSemaphorePermit> = None;
-    let source = track
-        .uri
-        .clone()
-        .filter(|uri| !uri.is_empty())
-        .unwrap_or_default();
+    let source = track.uri.clone().filter(|uri| !uri.is_empty()).unwrap_or_default();
     let modes: &[StreamMode] = if stream.is_some() {
         &[StreamMode::Direct]
     } else if is_youtube(track, &source) {
@@ -1469,11 +1566,7 @@ async fn start_pipeline(
         // needs to change the audio, otherwise decode it ourselves. yt-dlp is
         // only the safety net.
         if volume == 100 {
-            &[
-                StreamMode::NativeOpus,
-                StreamMode::Native,
-                StreamMode::YtdlpPipe,
-            ]
+            &[StreamMode::NativeOpus, StreamMode::Native, StreamMode::YtdlpPipe]
         } else {
             &[StreamMode::Native, StreamMode::YtdlpPipe]
         }
@@ -1482,17 +1575,11 @@ async fn start_pipeline(
     };
     let mut failures: Vec<String> = Vec::new();
     for (index, mode) in modes.iter().enumerate() {
-        if *mode != StreamMode::NativeOpus && slot.is_none() {
-            slot = acquire_pipeline_slot(config).await?;
-        }
         let mut pipeline = spawn_pipeline(track, seek_ms, volume, config, *mode, stream).await?;
         let wait = Duration::from_secs(config.start_timeout_seconds.max(1));
         let failure = match timeout(wait, pipeline.events.recv()).await {
             Ok(Some(AudioEvent::Frame(frame))) => {
                 pipeline.pending = Some(frame);
-                // The slot moves into the pipeline and is released when the
-                // pipeline is dropped at track end/stop.
-                pipeline._slot = slot;
                 return Ok(pipeline);
             }
             Ok(Some(AudioEvent::End(error))) => pipeline.error_detail(error),
@@ -1500,11 +1587,7 @@ async fn start_pipeline(
             Err(_) => format!("no audio arrived within {}s", config.start_timeout_seconds),
         };
         pipeline.stop().await;
-        let first_line = failure
-            .lines()
-            .next()
-            .unwrap_or("unknown error")
-            .to_string();
+        let first_line = failure.lines().next().unwrap_or("unknown error").to_string();
         if index + 1 < modes.len() {
             warn!(
                 tag = "player",
@@ -1528,30 +1611,19 @@ fn is_youtube(track: &Track, source: &str) -> bool {
 
 /// Extracts the 11 character video id from a track, its uri, or a YouTube URL.
 fn youtube_video_id(track: &Track, source: &str) -> Option<String> {
-    let valid = |id: &str| {
-        id.len() == 11
-            && id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-    };
+    let valid = |id: &str| id.len() == 11 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     if track.source_name.starts_with("youtube") && valid(&track.identifier) {
         return Some(track.identifier.clone());
     }
     if let Some(rest) = source.split("v=").nth(1) {
-        let id: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
+        let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
         if valid(&id) {
             return Some(id);
         }
     }
     for marker in ["youtu.be/", "/shorts/", "/embed/", "/live/"] {
         if let Some(rest) = source.split(marker).nth(1) {
-            let id: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .collect();
+            let id: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
             if valid(&id) {
                 return Some(id);
             }
@@ -1677,8 +1749,7 @@ mod tests {
         let (tx, events) = mpsc::channel(64);
         for index in 0..frames {
             // 0xFC is a 20 ms Opus packet header.
-            tx.try_send(AudioEvent::Frame(vec![0xFC, index as u8]))
-                .unwrap();
+            tx.try_send(AudioEvent::Frame(vec![0xFC, index as u8])).unwrap();
         }
         if then_end {
             tx.try_send(AudioEvent::End(None)).unwrap();
@@ -1692,7 +1763,6 @@ mod tests {
             ytdlp: None,
             stderr: Arc::new(Mutex::new(String::new())),
             feed_error: Arc::new(Mutex::new(String::new())),
-            _slot: None,
         }
     }
 
@@ -1781,7 +1851,10 @@ mod tests {
                 other => panic!("unexpected event: {other:?}"),
             }
         }
-        assert!(matches!(rx.recv().await, Some(AudioEvent::End(None))));
+        assert!(matches!(
+            rx.recv().await,
+            Some(AudioEvent::End(None))
+        ));
     }
 
     #[tokio::test]
@@ -1806,7 +1879,10 @@ mod tests {
     async fn garbage_is_an_error_not_a_panic() {
         let (tx, mut rx) = mpsc::channel(4);
         read_ogg_stream_async(Cursor::new(b"not ogg at all".to_vec()), tx).await;
-        assert!(matches!(rx.recv().await, Some(AudioEvent::End(Some(_)))));
+        assert!(matches!(
+            rx.recv().await,
+            Some(AudioEvent::End(Some(_)))
+        ));
     }
 
     #[test]
@@ -1831,10 +1907,7 @@ mod tests {
 /// Works out what to actually play for this track: the YouTube match for
 /// Spotify and Deezer, a direct stream for SoundCloud, Bandcamp and
 /// Audiomack, or the track itself.
-async fn prepare_source(
-    context: &PlaybackContext,
-    track: &Track,
-) -> Result<(Track, Option<StreamSpec>), String> {
+async fn prepare_source(context: &PlaybackContext, track: &Track) -> Result<(Track, Option<StreamSpec>), String> {
     if needs_audio_resolution(track) {
         let resolved = context.youtube.resolve_spotify_track(track).await?;
         return Ok(((*resolved).clone(), None));

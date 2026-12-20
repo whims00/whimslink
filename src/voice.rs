@@ -12,7 +12,6 @@
 //
 // Nothing here logs the voice token.
 
-use crate::sessions::Sessions;
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
     XChaCha20Poly1305, XNonce,
@@ -20,6 +19,7 @@ use chacha20poly1305::{
 use davey::{DaveSession, ProposalsOperationType, OPUS_SILENCE_PACKET};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use crate::sessions::Sessions;
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -34,7 +34,7 @@ use tokio::{
 };
 use tokio_tungstenite::{
     connect_async,
-    tungstenite::{protocol::CloseFrame, Error as WebSocketError, Message},
+    tungstenite::{protocol::CloseFrame, Message},
 };
 use tracing::{debug, info, warn};
 
@@ -82,7 +82,7 @@ pub struct VoiceHandle {
     status: watch::Receiver<VoiceStatus>,
 }
 
-enum VoiceCommand {
+pub(crate) enum VoiceCommand {
     Opus(Vec<u8>),
     /// Five Opus silence frames, then clear the speaking flag.
     Silence,
@@ -143,26 +143,9 @@ pub struct VoiceManager {
 impl VoiceManager {
     /// Creates or updates the voice connection for a guild. Player updates are
     /// full snapshots, so an unchanged voice block must not reconnect.
-    pub fn ensure(&self, mut credentials: VoiceCredentials, sessions: &Sessions) -> VoiceHandle {
+    pub fn ensure(&self, credentials: VoiceCredentials, sessions: &Sessions) -> VoiceHandle {
         let guild = credentials.guild_id.clone();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        // Some clients resend voice credentials without channelId/userId
-        // (the standard Lavalink voice object only carries token, sessionId
-        // and endpoint). DAVE needs the real snowflakes for its MLS group id,
-        // so reuse the ones already known for this guild instead of
-        // overwriting them with "".
-        if let Some(existing) = inner.get(&guild).map(|entry| entry.credentials.clone()) {
-            if credentials.channel_id.parse::<u64>().is_err()
-                && existing.channel_id.parse::<u64>().is_ok()
-            {
-                credentials.channel_id = existing.channel_id;
-            }
-            if credentials.user_id.parse::<u64>().is_err()
-                && existing.user_id.parse::<u64>().is_ok()
-            {
-                credentials.user_id = existing.user_id;
-            }
-        }
         if let Some(entry) = inner.get_mut(&guild) {
             if entry.credentials == credentials {
                 return entry.handle.clone();
@@ -198,6 +181,26 @@ impl VoiceManager {
             },
         );
         handle
+    }
+
+    /// Test only: registers a voice connection that is always ready and hands
+    /// back everything the player sends, instead of talking to Discord.
+    #[cfg(test)]
+    pub(crate) fn register_fake(&self, credentials: VoiceCredentials) -> mpsc::Receiver<VoiceCommand> {
+        let (audio_tx, audio_rx) = mpsc::channel(256);
+        let (_status_tx, status_rx) = watch::channel(VoiceStatus { connected: true, ready: true, ping: 1 });
+        let (credentials_tx, _credentials_rx) = watch::channel(Some(credentials.clone()));
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let handle = VoiceHandle {
+            session_id: credentials.lavalink_session.clone(),
+            audio: audio_tx,
+            status: status_rx,
+        };
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            credentials.guild_id.clone(),
+            VoiceEntry { credentials, credentials_tx, shutdown: shutdown_tx, handle },
+        );
+        audio_rx
     }
 
     pub fn remove_session(&self, session_id: &str) -> usize {
@@ -246,7 +249,10 @@ impl VoiceManager {
     }
 
     pub fn len(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     pub fn ready_len(&self) -> usize {
@@ -265,10 +271,7 @@ enum SessionEnd {
     /// Worth retrying with the same credentials.
     Closed(String),
     /// Discord closed the socket with a code no retry can fix.
-    Fatal {
-        code: u16,
-        reason: String,
-    },
+    Fatal { code: u16, reason: String },
 }
 
 fn close_end(frame: Option<CloseFrame<'static>>) -> SessionEnd {
@@ -279,60 +282,11 @@ fn close_end(frame: Option<CloseFrame<'static>>) -> SessionEnd {
             if is_fatal_close(code) {
                 SessionEnd::Fatal { code, reason }
             } else {
-                SessionEnd::Closed(format!(
-                    "voice websocket closed with code {code} ({reason})"
-                ))
+                SessionEnd::Closed(format!("voice websocket closed with code {code} ({reason})"))
             }
         }
         None => SessionEnd::Closed("voice websocket closed without a close code".into()),
     }
-}
-
-fn websocket_connect_error(error: WebSocketError) -> String {
-    match error {
-        WebSocketError::Http(response) => {
-            let headers = response.headers();
-            let header = |name| {
-                headers
-                    .get(name)
-                    .and_then(|value| value.to_str().ok())
-                    .unwrap_or("unavailable")
-            };
-            let body = response.body().as_deref().map(|body| {
-                String::from_utf8_lossy(body)
-                    .chars()
-                    .take(512)
-                    .collect::<String>()
-            });
-            format!(
-                "websocket handshake rejected with HTTP {}; server={}, content-type={}, cf-ray={}, response body (up to 512 chars)={body:?}",
-                response.status(),
-                header("server"),
-                header("content-type"),
-                header("cf-ray"),
-            )
-        }
-        error => format!("websocket connect failed: {error}"),
-    }
-}
-
-fn voice_gateway_url(endpoint: &str) -> String {
-    let endpoint = endpoint.trim();
-    let (authority_and_path, query) = endpoint.split_once('?').unwrap_or((endpoint, ""));
-    let scheme_end = authority_and_path.find("://").map_or(0, |index| index + 3);
-    let has_path = authority_and_path[scheme_end..].contains('/');
-    let base = if has_path {
-        authority_and_path.to_string()
-    } else {
-        format!("{authority_and_path}/")
-    };
-    let query = query
-        .split('&')
-        .filter(|parameter| !parameter.is_empty() && !parameter.starts_with("v="))
-        .chain(std::iter::once("v=8"))
-        .collect::<Vec<_>>()
-        .join("&");
-    format!("{base}?{query}")
 }
 
 /// Waits until the client hands over new voice credentials. Returns false when
@@ -344,19 +298,6 @@ async fn wait_for_new_credentials(
     tokio::select! {
         changed = credentials_rx.changed() => changed.is_ok() && !*shutdown.borrow(),
         _ = shutdown.changed() => false,
-    }
-}
-
-/// Which required snowflake field is missing/invalid in these credentials,
-/// if any. DAVE cannot start without both, and retrying the same
-/// credentials will always fail the same way.
-fn invalid_credential_field(credentials: &VoiceCredentials) -> Option<&'static str> {
-    if credentials.channel_id.parse::<u64>().is_err() {
-        Some("channelId")
-    } else if credentials.user_id.parse::<u64>().is_err() {
-        Some("user id")
-    } else {
-        None
     }
 }
 
@@ -390,28 +331,6 @@ async fn run_voice(
         let Some(credentials) = credentials_rx.borrow().clone() else {
             break;
         };
-        // Bad credentials are deterministic: connecting would only fail at
-        // DAVE init, over and over. Skip the retry loop and wait for the
-        // client to hand over a corrected voice update instead.
-        if let Some(field) = invalid_credential_field(&credentials) {
-            warn!(
-                tag = "voice",
-                "Voice connection for guild {} not started: credentials are missing a valid {field}. The client must send voice.channelId (the standard Lavalink voice object omits it, but DAVE needs the real channel snowflake). Waiting for new voice credentials.",
-                credentials.guild_id
-            );
-            emit_closed(
-                &sessions,
-                &credentials,
-                1006,
-                &format!("missing valid {field}"),
-            );
-            if !wait_for_new_credentials(&mut credentials_rx, &mut shutdown).await {
-                break;
-            }
-            backoff = 1;
-            failures = 0;
-            continue;
-        }
         let result = voice_session(
             &credentials,
             &mut audio_rx,
@@ -489,34 +408,19 @@ async fn voice_session(
     status: &watch::Sender<VoiceStatus>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> SessionEnd {
-    let raw_endpoint = credentials.endpoint.trim();
-    if raw_endpoint.is_empty() {
+    let endpoint = credentials.endpoint.trim();
+    if endpoint.is_empty() {
         return SessionEnd::Closed("empty voice endpoint".into());
     }
-    let endpoint_url = if raw_endpoint.starts_with("wss://") || raw_endpoint.starts_with("ws://") {
-        raw_endpoint.to_string()
+    let url = if endpoint.starts_with("wss://") || endpoint.starts_with("ws://") {
+        format!("{endpoint}?v=8")
     } else {
-        format!("wss://{raw_endpoint}")
+        format!("wss://{endpoint}?v=8")
     };
-    let url = voice_gateway_url(&endpoint_url);
 
     let socket = match timeout(Duration::from_secs(15), connect_async(&url)).await {
         Ok(Ok((socket, _response))) => socket,
-        Ok(Err(error)) => {
-            let has_scheme =
-                raw_endpoint.starts_with("wss://") || raw_endpoint.starts_with("ws://");
-            let has_query = raw_endpoint.contains('?');
-            let has_path = raw_endpoint
-                .trim_start_matches("wss://")
-                .trim_start_matches("ws://")
-                .contains('/');
-            return SessionEnd::Closed(format!(
-                "{} (endpoint_has_scheme={has_scheme}, endpoint_has_path={has_path}, endpoint_has_query={has_query}, voice_session_present={}, token_present={})",
-                websocket_connect_error(error),
-                !credentials.voice_session.is_empty(),
-                !credentials.token.is_empty(),
-            ));
-        }
+        Ok(Err(error)) => return SessionEnd::Closed(format!("websocket connect failed: {error}")),
         Err(_) => return SessionEnd::Closed("websocket connect timed out".into()),
     };
     let (mut write, mut read) = socket.split();
@@ -877,7 +781,8 @@ async fn voice_session(
             if ready {
                 info!(
                     tag = "voice",
-                    "Voice connection ready for guild {}.", credentials.guild_id
+                    "Voice connection ready for guild {}.",
+                    credentials.guild_id
                 );
             }
         } else if ready && ping != status.borrow().ping {
@@ -946,7 +851,9 @@ where
     let mut message = Vec::with_capacity(payload.len() + 1);
     message.push(opcode);
     message.extend_from_slice(payload);
-    sink.send(Message::Binary(message)).await.map_err(|_| ())
+    sink.send(Message::Binary(message))
+        .await
+        .map_err(|_| ())
 }
 
 fn now_ms() -> u64 {
@@ -956,7 +863,11 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-async fn udp_handshake(ip: &str, port: u16, ssrc: u32) -> Result<(UdpSocket, String, u16), String> {
+async fn udp_handshake(
+    ip: &str,
+    port: u16,
+    ssrc: u32,
+) -> Result<(UdpSocket, String, u16), String> {
     let socket = UdpSocket::bind("0.0.0.0:0")
         .await
         .map_err(|error| format!("could not bind UDP: {error}"))?;
@@ -1099,11 +1010,11 @@ impl DaveState {
         let user_id = credentials
             .user_id
             .parse::<u64>()
-            .map_err(|_| "the bot user id is missing or not a snowflake".to_string())?;
+            .map_err(|_| "the bot user id is not a snowflake".to_string())?;
         let channel_id = credentials
             .channel_id
             .parse::<u64>()
-            .map_err(|_| "voice credentials have no valid channelId (client must send voice.channelId)".to_string())?;
+            .map_err(|_| "the voice channel id is not a snowflake".to_string())?;
         let session = DaveSession::new(version, user_id, channel_id, None)
             .map_err(|error| format!("{error}"))?;
         Ok(Self {
@@ -1197,10 +1108,7 @@ impl DaveState {
     fn prepare_transition(&mut self, transition: u16, version: u16) -> bool {
         self.pending.insert(transition, version);
         if let Err(error) = self.session.prepare_transition(transition, version) {
-            warn!(
-                tag = "voice",
-                "Could not prepare DAVE transition {transition}: {error}."
-            );
+            warn!(tag = "voice", "Could not prepare DAVE transition {transition}: {error}.");
             self.pending.remove(&transition);
             return false;
         }
@@ -1223,15 +1131,9 @@ impl DaveState {
                 }
             }
             Ok(false) => {
-                debug!(
-                    tag = "voice",
-                    "DAVE transition {transition} was not pending."
-                );
+                debug!(tag = "voice", "DAVE transition {transition} was not pending.");
             }
-            Err(error) => warn!(
-                tag = "voice",
-                "Could not execute DAVE transition {transition}: {error}."
-            ),
+            Err(error) => warn!(tag = "voice", "Could not execute DAVE transition {transition}: {error}."),
         }
     }
 
@@ -1239,16 +1141,11 @@ impl DaveState {
         if epoch != 1 || version == 0 {
             return None;
         }
-        if let Err(error) = self.session.reinit(
-            NonZeroU16::new(version).unwrap(),
-            self.user_id,
-            self.channel_id,
-            None,
-        ) {
-            warn!(
-                tag = "voice",
-                "Could not re-initialize DAVE for the new epoch: {error}."
-            );
+        if let Err(error) = self
+            .session
+            .reinit(NonZeroU16::new(version).unwrap(), self.user_id, self.channel_id, None)
+        {
+            warn!(tag = "voice", "Could not re-initialize DAVE for the new epoch: {error}.");
             return None;
         }
         self.protocol_version = version;
@@ -1256,10 +1153,7 @@ impl DaveState {
         match self.key_package() {
             Ok(package) => Some(package),
             Err(error) => {
-                warn!(
-                    tag = "voice",
-                    "Could not create a key package for the new epoch: {error}."
-                );
+                warn!(tag = "voice", "Could not create a key package for the new epoch: {error}.");
                 None
             }
         }
@@ -1284,30 +1178,6 @@ mod tests {
     }
 
     #[test]
-    fn missing_snowflakes_are_reported_as_invalid_credentials() {
-        let credentials = |channel_id: &str, user_id: &str| VoiceCredentials {
-            guild_id: "1".into(),
-            lavalink_session: "s".into(),
-            voice_session: "vs".into(),
-            channel_id: channel_id.into(),
-            user_id: user_id.into(),
-            token: "t".into(),
-            endpoint: "e".into(),
-        };
-        // The standard Lavalink voice object has no channelId: after a node
-        // restart a resend built from it reaches us with "".
-        assert_eq!(
-            invalid_credential_field(&credentials("", "42")),
-            Some("channelId")
-        );
-        assert_eq!(
-            invalid_credential_field(&credentials("123", "")),
-            Some("user id")
-        );
-        assert_eq!(invalid_credential_field(&credentials("123", "42")), None);
-    }
-
-    #[test]
     fn only_unrecoverable_close_codes_are_fatal() {
         // 4014: kicked or channel deleted, 4006: session no longer valid.
         assert!(is_fatal_close(4014));
@@ -1317,22 +1187,6 @@ mod tests {
         assert!(!is_fatal_close(4015));
         assert!(!is_fatal_close(4021));
         assert!(!is_fatal_close(1006));
-    }
-
-    #[test]
-    fn voice_gateway_url_uses_root_path_when_endpoint_has_no_path() {
-        assert_eq!(
-            voice_gateway_url("wss://c-syd01.discord.media:2053"),
-            "wss://c-syd01.discord.media:2053/?v=8"
-        );
-    }
-
-    #[test]
-    fn voice_gateway_url_preserves_endpoint_path_and_replaces_version() {
-        assert_eq!(
-            voice_gateway_url("seas.discord.media:443/1549548948367212697?v=4"),
-            "seas.discord.media:443/1549548948367212697?v=8"
-        );
     }
 
     #[test]
@@ -1366,12 +1220,10 @@ mod tests {
         // The header used for encryption is the state before transport.encrypt
         // incremented sequence/timestamp.
         let used_seq = transport.sequence.wrapping_sub(1);
-        let used_ts = transport
-            .timestamp
+        let used_ts = transport.timestamp
             .wrapping_sub((opus_duration_ms(&opus) * 48.0).round() as u32);
         let mut used = [0u8; 12];
-        used[0] = 0x80;
-        used[1] = 0x78;
+        used[0] = 0x80; used[1] = 0x78;
         used[2..4].copy_from_slice(&used_seq.to_be_bytes());
         used[4..8].copy_from_slice(&used_ts.to_be_bytes());
         used[8..12].copy_from_slice(&transport.header()[8..12]);

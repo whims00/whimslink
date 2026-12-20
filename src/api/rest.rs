@@ -1,8 +1,8 @@
 // whimslink/src/api/rest.rs
 use crate::{
     cache::CacheStats,
-    playback::{PlaybackContext, PlaybackRequest},
     players::{self, Player},
+    playback::{PlaybackContext, PlaybackRequest},
     sources::{spotify::is_spotify_identifier, track::Track},
     voice::VoiceCredentials,
     AppState,
@@ -17,33 +17,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc};
 use tracing::{debug, info, warn};
-
-/// Lavalink-style error body for a session id this node has no live
-/// WebSocket for (node restarted, or the client kept a pre-restart id).
-fn unknown_session(session_id: &str, guild_id: Option<&str>) -> (StatusCode, Json<Value>) {
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let target = match guild_id {
-        Some(guild) => format!("player update for guild {guild}"),
-        None => "session update".to_string(),
-    };
-    warn!(
-        tag = "player",
-        "Rejecting {target} on unknown session {session_id}. The node has no live connection for it (restarted, or a stale session id): the client must use the sessionId from the latest \"ready\" op and resend voice credentials for guilds it is still connected to."
-    );
-    (
-        StatusCode::NOT_FOUND,
-        Json(json!({
-            "timestamp": timestamp,
-            "status": 404,
-            "error": "Session not found",
-            "message": format!("No live session {session_id}; reconnected clients get a new sessionId from the ready op and must resend voice credentials."),
-            "path": "/v4/sessions/"
-        })),
-    )
-}
 
 pub async fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -77,12 +50,6 @@ fn cache_json(stats: &CacheStats) -> Value {
     })
 }
 
-fn source_managers(state: &AppState) -> Vec<&'static str> {
-    let mut names = vec!["youtube", "spotify"];
-    names.extend(state.sources.names());
-    names
-}
-
 pub async fn stats(State(state): State<Arc<AppState>>) -> Json<Value> {
     let players = state.players.len();
     let playing_players = state.players.playing_len();
@@ -92,33 +59,6 @@ pub async fn stats(State(state): State<Arc<AppState>>) -> Json<Value> {
     let tracks = state.youtube.cache_stats();
     let misses = state.youtube.miss_stats();
     let (resolved, failed, slots) = state.youtube.resolution_stats();
-    let network_entries = state.network.snapshot();
-    let network_history: Vec<Value> = network_entries
-        .iter()
-        .map(|entry| {
-            json!({
-                "timestamp": entry.timestamp_ms,
-                "downloadMbps": entry.download_mbps,
-                "uploadMbps": entry.upload_mbps,
-                "latencyMs": entry.latency_ms,
-                "rating": entry.rating,
-                "error": entry.error
-            })
-        })
-        .collect();
-    let latest_network = network_entries.last();
-    let traffic_entries = state.network_traffic.snapshot();
-    let traffic_history: Vec<Value> = traffic_entries
-        .iter()
-        .map(|entry| {
-            json!({
-                "timestamp": entry.timestamp_ms,
-                "downloadMbps": entry.download_mbps,
-                "uploadMbps": entry.upload_mbps
-            })
-        })
-        .collect();
-    let latest_traffic = traffic_entries.last();
     Json(json!({
         "players": players,
         "playingPlayers": playing_players,
@@ -135,7 +75,6 @@ pub async fn stats(State(state): State<Arc<AppState>>) -> Json<Value> {
             "processVirtual": resources.process_virtual_memory
         },
         "cpu": {
-            "sampledAt": resources.sampled_at_ms,
             "cores": resources.cpu_cores,
             "systemLoad": resources.system_cpu_usage as f64 / 100.0,
             "lavalinkLoad": if resources.cpu_cores == 0 { 0.0 } else {
@@ -157,19 +96,6 @@ pub async fn stats(State(state): State<Arc<AppState>>) -> Json<Value> {
             "failed": failed,
             "freeSlots": slots,
             "breakerOpen": state.youtube.breaker_open()
-        },
-        "network": {
-            "downloadMbps": latest_network.and_then(|entry| entry.download_mbps),
-            "uploadMbps": latest_network.and_then(|entry| entry.upload_mbps),
-            "latencyMs": latest_network.and_then(|entry| entry.latency_ms),
-            "rating": latest_network.map(|entry| entry.rating).unwrap_or("pending"),
-            "error": latest_network.and_then(|entry| entry.error.as_deref()),
-            "history": network_history
-        },
-        "traffic": {
-            "downloadMbps": latest_traffic.map(|entry| entry.download_mbps),
-            "uploadMbps": latest_traffic.map(|entry| entry.upload_mbps),
-            "history": traffic_history
         }
     }))
 }
@@ -191,25 +117,12 @@ pub async fn update_player(
     State(state): State<Arc<AppState>>,
     Path((session_id, guild_id)): Path<(String, String)>,
     Json(body): Json<Value>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    // A session this node has never seen (or that already disconnected):
-    // accepting the update would create an orphan player whose events go
-    // nowhere and that has no voice credentials, failing far away from the
-    // actual mistake. Lavalink answers 404 here too.
-    if !state.sessions.contains(&session_id) {
-        return Err(unknown_session(&session_id, Some(&guild_id)));
-    }
+) -> Json<Value> {
     let mut parts: Vec<String> = Vec::new();
 
     let explicit_track = matches!(body.pointer("/track/encoded"), Some(Value::String(_)));
-    let raw_encoded = body
-        .pointer("/track/encoded")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let raw_user_data = body
-        .pointer("/track/userData")
-        .filter(|value| value.is_object())
-        .cloned();
+    let raw_encoded = body.pointer("/track/encoded").and_then(Value::as_str).map(str::to_owned);
+    let raw_user_data = body.pointer("/track/userData").filter(|value| value.is_object()).cloned();
     let decoded = match body.pointer("/track/encoded") {
         Some(Value::Null) => {
             parts.push("stop track".into());
@@ -256,9 +169,34 @@ pub async fn update_player(
         Some(track) => track,
         None => existing.as_ref().and_then(|player| player.track.clone()),
     };
-    let wants_audio = track.as_ref().is_some_and(|track| {
-        matches!(track.source_name.as_str(), "spotify" | "deezer") && !is_resolved_audio(track)
-    });
+    let wants_audio = track
+        .as_ref()
+        .is_some_and(|track| matches!(track.source_name.as_str(), "spotify" | "deezer") && !is_resolved_audio(track));
+
+    // `nextTrack` queues the upcoming track (null clears it). `crossfade`
+    // configures blending into it. A new current track discards the old queue.
+    let next_track = match body.get("nextTrack") {
+        Some(Value::Null) => None,
+        Some(value) => {
+            let queued = value.get("encoded").and_then(Value::as_str).and_then(|raw| {
+                Track::decode(&raw.trim().replace(' ', "+")).ok().map(|track| crate::players::NextSlot {
+                    track,
+                    encoded: raw.trim().replace(' ', "+"),
+                    user_data: value.get("userData").filter(|data| data.is_object()).cloned().unwrap_or_else(|| json!({})),
+                })
+            });
+            if queued.is_none() {
+                warn!(tag = "player", "Ignoring an invalid nextTrack for guild {guild_id}.");
+            }
+            queued.or_else(|| existing.as_ref().and_then(|player| player.next_track.clone()))
+        }
+        None if explicit_track => None,
+        None => existing.as_ref().and_then(|player| player.next_track.clone()),
+    };
+    let crossfade_settings = body
+        .get("crossfade")
+        .and_then(crate::playback::crossfade::Settings::from_request)
+        .or_else(|| existing.as_ref().and_then(|player| player.crossfade));
 
     let player = Player {
         session_id: session_id.clone(),
@@ -279,6 +217,8 @@ pub async fn update_player(
                 .map(|player| player.user_data.clone())
                 .unwrap_or_else(|| json!({}))
         },
+        next_track,
+        crossfade: crossfade_settings,
         volume: body
             .get("volume")
             .and_then(Value::as_u64)
@@ -307,33 +247,29 @@ pub async fn update_player(
         .players
         .update(player.clone(), state.config.player.max_players);
 
-    let voice = voice_endpoint
-        .clone()
-        .as_deref()
-        .filter(|ep| !ep.is_empty())
-        .and_then(|_| {
-            Some(VoiceCredentials {
-                guild_id: guild_id.clone(),
-                lavalink_session: session_id.clone(),
-                voice_session: body
-                    .pointer("/voice/sessionId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                channel_id: body
-                    .pointer("/voice/channelId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                user_id: state.sessions.user_id(&session_id).unwrap_or_default(),
-                token: body
-                    .pointer("/voice/token")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                endpoint: voice_endpoint.clone()?,
-            })
-        });
+    let voice = voice_endpoint.clone().as_deref().filter(|ep| !ep.is_empty()).and_then(|_| {
+        Some(VoiceCredentials {
+            guild_id: guild_id.clone(),
+            lavalink_session: session_id.clone(),
+            voice_session: body
+                .pointer("/voice/sessionId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            channel_id: body
+                .pointer("/voice/channelId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            user_id: state.sessions.user_id(&session_id).unwrap_or_default(),
+            token: body
+                .pointer("/voice/token")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            endpoint: voice_endpoint.clone()?,
+        })
+    });
 
     // Only an explicit `position` in this request is a seek. Anything else
     // (pause, volume, shuffle, loop, ...) must leave the playhead alone.
@@ -356,6 +292,8 @@ pub async fn update_player(
             track: player.track.clone(),
             encoded: player.encoded.clone(),
             user_data: player.user_data.clone(),
+            next: player.next_track.clone(),
+            crossfade: player.crossfade.unwrap_or(state.config.crossfade),
             explicit_track,
             position_ms,
             volume: player.volume,
@@ -390,7 +328,7 @@ pub async fn update_player(
         }
     }
 
-    Ok(Json(player.to_json()))
+    Json(player.to_json())
 }
 
 fn is_resolved_audio(track: &Track) -> bool {
@@ -412,12 +350,8 @@ pub async fn destroy_player(
     // Stop the track and close the voice connection too. Without this the
     // voice task keeps running with dead credentials and reconnects forever.
     state.playback.shutdown(&session_id, &guild_id);
-    state
-        .sponsorblock
-        .remove(&players::key(&session_id, &guild_id));
-    state
-        .lyrics
-        .unsubscribe(&players::key(&session_id, &guild_id));
+    state.sponsorblock.remove(&players::key(&session_id, &guild_id));
+    state.lyrics.unsubscribe(&players::key(&session_id, &guild_id));
     state.voice.remove_guild_for_session(&guild_id, &session_id);
     StatusCode::NO_CONTENT
 }
@@ -429,8 +363,8 @@ pub struct SessionUpdate {
 }
 
 /// PATCH /v4/sessions/{sessionId}
-/// Shoukaku sends this right after "ready" to configure session resuming:
-/// whether the session survives a dropped socket, and for how long.
+/// Shoukaku sends this right after "ready" to configure session resuming.
+/// We only echo the settings back for now, real resuming comes later.
 pub async fn update_session(
     State(state): State<Arc<AppState>>,
     Path(session_id): Path<String>,
@@ -484,12 +418,11 @@ fn flag(map: &HashMap<String, String>, name: &str) -> bool {
 /// Spotify collections are answered from metadata unless `?resolve=audio` is
 /// given (or `resolve.mode = "eager"` is configured), which keeps large
 /// playlists as fast to load as NodeLink.
-///
-/// Besides `identifier` it understands `limit` and `offset`, so a client can
-/// start playing the first track of a big playlist right away and fetch the
-/// rest while it plays. Playlist results say how many tracks there are in
-/// total (`pluginInfo.totalTracks`) and where the next window starts
-/// (`pluginInfo.nextOffset`).
+/// `GET /v4/loadtracks`. Besides `identifier` it understands `limit` and
+/// `offset`, so a client can start playing the first track of a big playlist
+/// right away and fetch the rest while it plays. Playlist results say how many
+/// tracks there are in total (`pluginInfo.totalTracks`) and where the next
+/// window starts (`pluginInfo.nextOffset`).
 pub async fn load_tracks(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
@@ -526,9 +459,7 @@ fn window_result(mut result: Value, offset: usize, limit: Option<usize>) -> Valu
                 let mut list = list;
                 window(&mut list);
                 let returned = list.len();
-                let known_total = result["data"]["pluginInfo"]["totalTracks"]
-                    .as_u64()
-                    .map(|n| n as usize);
+                let known_total = result["data"]["pluginInfo"]["totalTracks"].as_u64().map(|n| n as usize);
                 let total = known_total.unwrap_or(fetched).max(offset + returned);
                 result["data"]["tracks"] = Value::Array(list);
                 let info = &mut result["data"]["pluginInfo"];
@@ -541,10 +472,7 @@ fn window_result(mut result: Value, offset: usize, limit: Option<usize>) -> Valu
                     info["nextOffset"] = json!(offset + returned);
                 }
             }
-            if result["data"]["tracks"]
-                .as_array()
-                .is_some_and(Vec::is_empty)
-            {
+            if result["data"]["tracks"].as_array().is_some_and(Vec::is_empty) {
                 return json!({ "loadType": "empty", "data": {} });
             }
         }
@@ -614,7 +542,7 @@ async fn load_tracks_inner(state: Arc<AppState>, q: HashMap<String, String>) -> 
         return Json(state.youtube.load(&id, load_limit).await);
     }
     if let Some(result) = state.sources.load(&id, load_limit).await {
-        info!(tag = "load", "Loaded an extra track source identifier.");
+        info!(tag = "load", "Loaded a track source identifier.");
         return Json(result);
     }
 
@@ -662,31 +590,16 @@ fn api_error(status: StatusCode, error: &str, message: &str, path: &str) -> ApiE
 }
 
 /// GET /v4/decodetrack?encodedTrack=...
-pub async fn decode_track(
-    Query(query): Query<HashMap<String, String>>,
-) -> Result<Json<Value>, ApiError> {
+pub async fn decode_track(Query(query): Query<HashMap<String, String>>) -> Result<Json<Value>, ApiError> {
     const PATH: &str = "/v4/decodetrack";
     // Clients sometimes send base64 with the `+` turned into a space.
     let encoded = query
         .get("encodedTrack")
         .map(|value| value.trim().replace(' ', "+"))
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::BAD_REQUEST,
-                "Bad Request",
-                "Missing encodedTrack parameter.",
-                PATH,
-            )
-        })?;
-    let track = Track::decode(&encoded).map_err(|error| {
-        api_error(
-            StatusCode::BAD_REQUEST,
-            "Bad Request",
-            &format!("Invalid encoded track: {error}"),
-            PATH,
-        )
-    })?;
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Bad Request", "Missing encodedTrack parameter.", PATH))?;
+    let track = Track::decode(&encoded)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, "Bad Request", &format!("Invalid encoded track: {error}"), PATH))?;
     let mut value = track.to_json();
     value["encoded"] = json!(encoded);
     Ok(Json(value))
@@ -698,35 +611,15 @@ pub async fn decode_tracks(Json(body): Json<Value>) -> Result<Json<Value>, ApiEr
     let list = body
         .as_array()
         .filter(|list| !list.is_empty())
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::BAD_REQUEST,
-                "Bad Request",
-                "Body must be a non-empty array of encoded tracks.",
-                PATH,
-            )
-        })?;
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Bad Request", "Body must be a non-empty array of encoded tracks.", PATH))?;
     let mut tracks = Vec::with_capacity(list.len());
     for item in list {
         let encoded = item
             .as_str()
             .map(|value| value.trim().replace(' ', "+"))
-            .ok_or_else(|| {
-                api_error(
-                    StatusCode::BAD_REQUEST,
-                    "Bad Request",
-                    "Every entry must be an encoded track string.",
-                    PATH,
-                )
-            })?;
-        let track = Track::decode(&encoded).map_err(|error| {
-            api_error(
-                StatusCode::BAD_REQUEST,
-                "Bad Request",
-                &format!("Invalid encoded track: {error}"),
-                PATH,
-            )
-        })?;
+            .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Bad Request", "Every entry must be an encoded track string.", PATH))?;
+        let track = Track::decode(&encoded)
+            .map_err(|error| api_error(StatusCode::BAD_REQUEST, "Bad Request", &format!("Invalid encoded track: {error}"), PATH))?;
         let mut value = track.to_json();
         value["encoded"] = json!(encoded);
         tracks.push(value);
@@ -736,10 +629,7 @@ pub async fn decode_tracks(Json(body): Json<Value>) -> Result<Json<Value>, ApiEr
 
 /// Builds a track from a NodeLink style info object (or `{ "info": {...} }`).
 fn track_from_info(value: &Value) -> Option<Track> {
-    let info = value
-        .get("info")
-        .filter(|info| info.is_object())
-        .unwrap_or(value);
+    let info = value.get("info").filter(|info| info.is_object()).unwrap_or(value);
     let text = |key: &str| info.get(key).and_then(Value::as_str).map(str::to_owned);
     let nullable = |key: &str| match info.get(key) {
         Some(Value::Null) | None => Some(None),
@@ -767,32 +657,15 @@ pub async fn encode_track(
     const PATH: &str = "/v4/encodetrack";
     let candidate = match query.get("track").filter(|value| !value.trim().is_empty()) {
         Some(raw) => serde_json::from_str::<Value>(raw).map_err(|_| {
-            api_error(
-                StatusCode::BAD_REQUEST,
-                "Bad Request",
-                "Track payload must be a valid track info object.",
-                PATH,
-            )
+            api_error(StatusCode::BAD_REQUEST, "Bad Request", "Track payload must be a valid track info object.", PATH)
         })?,
         None => body
             .map(|Json(value)| value)
             .filter(Value::is_object)
-            .ok_or_else(|| {
-                api_error(
-                    StatusCode::BAD_REQUEST,
-                    "Bad Request",
-                    "Track payload is required.",
-                    PATH,
-                )
-            })?,
+            .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Bad Request", "Track payload is required.", PATH))?,
     };
     let track = track_from_info(&candidate).ok_or_else(|| {
-        api_error(
-            StatusCode::BAD_REQUEST,
-            "Bad Request",
-            "Track payload must be a valid track info object.",
-            PATH,
-        )
+        api_error(StatusCode::BAD_REQUEST, "Bad Request", "Track payload must be a valid track info object.", PATH)
     })?;
     Ok(Json(Value::String(track.encode())))
 }
@@ -800,23 +673,11 @@ pub async fn encode_track(
 /// POST /v4/encodedtracks (also /v4/encodetracks) with an array of track infos.
 pub async fn encode_tracks(Json(body): Json<Value>) -> Result<Json<Value>, ApiError> {
     const PATH: &str = "/v4/encodedtracks";
-    let invalid = || {
-        api_error(
-            StatusCode::BAD_REQUEST,
-            "Invalid request",
-            "tracks parameter must be an array and cannot be empty.",
-            PATH,
-        )
-    };
-    let list = body
-        .as_array()
-        .filter(|list| !list.is_empty())
-        .ok_or_else(invalid)?;
+    let invalid = || api_error(StatusCode::BAD_REQUEST, "Invalid request", "tracks parameter must be an array and cannot be empty.", PATH);
+    let list = body.as_array().filter(|list| !list.is_empty()).ok_or_else(invalid)?;
     let mut encoded = Vec::with_capacity(list.len());
     for item in list {
-        encoded.push(Value::String(
-            track_from_info(item).ok_or_else(invalid)?.encode(),
-        ));
+        encoded.push(Value::String(track_from_info(item).ok_or_else(invalid)?.encode()));
     }
     Ok(Json(Value::Array(encoded)))
 }
@@ -842,37 +703,48 @@ pub async fn get_player(
         })
 }
 
-fn sponsorblock_target(
-    state: &AppState,
-    session_id: &str,
-    guild_id: &str,
-    path: &str,
-) -> Result<Arc<std::sync::Mutex<crate::sponsorblock::State>>, ApiError> {
-    if guild_id.len() < 17 || guild_id.len() > 20 || !guild_id.chars().all(|c| c.is_ascii_digit()) {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "Bad Request",
-            "Invalid path parameters",
-            path,
-        ));
+#[cfg(test)]
+mod track_route_tests {
+    use super::*;
+
+    #[test]
+    fn encode_then_decode_round_trips_through_the_route_helpers() {
+        let info = json!({
+            "identifier": "dQw4w9WgXcQ", "title": "Song", "author": "Artist",
+            "length": 212000, "isStream": false,
+            "uri": "https://open.spotify.com/track/abc", "artworkUrl": null,
+            "isrc": null, "sourceName": "spotify", "position": 0
+        });
+        // Both the bare info object and the { "info": ... } wrapper work.
+        let bare = track_from_info(&info).unwrap();
+        let wrapped = track_from_info(&json!({ "info": info })).unwrap();
+        assert_eq!(bare, wrapped);
+        let decoded = Track::decode(&bare.encode()).unwrap();
+        assert_eq!(decoded, bare);
     }
-    if state
-        .players
-        .get(&players::key(session_id, guild_id))
-        .is_none()
-    {
-        return Err(api_error(
-            StatusCode::NOT_FOUND,
-            "Not Found",
-            "Player not found",
-            path,
-        ));
+
+    #[test]
+    fn incomplete_track_info_is_rejected() {
+        assert!(track_from_info(&json!({ "title": "no identifier" })).is_none());
+        assert!(track_from_info(&json!({
+            "identifier": "x", "title": "t", "author": "a", "length": 1,
+            "isStream": false, "uri": 5, "sourceName": "s"
+        })).is_none());
     }
-    Ok(state
-        .sponsorblock
-        .state(&players::key(session_id, guild_id)))
 }
 
+fn sponsorblock_target(state: &AppState, session_id: &str, guild_id: &str, path: &str) -> Result<Arc<std::sync::Mutex<crate::sponsorblock::State>>, ApiError> {
+    if guild_id.len() < 17 || guild_id.len() > 20 || !guild_id.chars().all(|c| c.is_ascii_digit()) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Bad Request", "Invalid path parameters", path));
+    }
+    let key = players::key(session_id, guild_id);
+    if state.players.get(&key).is_none() {
+        return Err(api_error(StatusCode::NOT_FOUND, "Not Found", "Player not found", path));
+    }
+    Ok(state.sponsorblock.state(&key))
+}
+
+/// GET /v4/sessions/{sessionId}/players/{guildId}/sponsorblock
 pub async fn get_sponsorblock(
     State(state): State<Arc<AppState>>,
     Path((session_id, guild_id)): Path<(String, String)>,
@@ -883,6 +755,7 @@ pub async fn get_sponsorblock(
     Ok(Json(json))
 }
 
+/// PATCH .../sponsorblock changes enabled, categories, actionTypes, skipMarginMs.
 pub async fn patch_sponsorblock(
     State(state): State<Arc<AppState>>,
     Path((session_id, guild_id)): Path<(String, String)>,
@@ -897,6 +770,7 @@ pub async fn patch_sponsorblock(
     Ok(Json(guard.to_json()))
 }
 
+/// POST .../sponsorblock with `{ "segments": [...] }` sets the segments by hand.
 pub async fn post_sponsorblock(
     State(state): State<Arc<AppState>>,
     Path((session_id, guild_id)): Path<(String, String)>,
@@ -904,18 +778,8 @@ pub async fn post_sponsorblock(
 ) -> Result<Json<Value>, ApiError> {
     let path = format!("/v4/sessions/{session_id}/players/{guild_id}/sponsorblock");
     let target = sponsorblock_target(&state, &session_id, &guild_id, &path)?;
-    let invalid = || {
-        api_error(
-            StatusCode::BAD_REQUEST,
-            "Bad Request",
-            "Invalid segments array",
-            &path,
-        )
-    };
-    let list = body
-        .get("segments")
-        .and_then(Value::as_array)
-        .ok_or_else(invalid)?;
+    let invalid = || api_error(StatusCode::BAD_REQUEST, "Bad Request", "Invalid segments array", &path);
+    let list = body.get("segments").and_then(Value::as_array).ok_or_else(invalid)?;
     let segments = list
         .iter()
         .map(crate::sponsorblock::Segment::from_client)
@@ -926,6 +790,7 @@ pub async fn post_sponsorblock(
     Ok(Json(guard.to_json()))
 }
 
+/// DELETE .../sponsorblock clears the segments of the current track.
 pub async fn delete_sponsorblock(
     State(state): State<Arc<AppState>>,
     Path((session_id, guild_id)): Path<(String, String)>,
@@ -936,94 +801,10 @@ pub async fn delete_sponsorblock(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// GET /v4/loadlyrics?encodedTrack=...&lang=...&source=...&type=...
-pub async fn load_lyrics(
-    State(state): State<Arc<AppState>>,
-    Query(query): Query<HashMap<String, String>>,
-) -> Result<Json<Value>, ApiError> {
-    const PATH: &str = "/v4/loadlyrics";
-    let encoded = query
-        .get("encodedTrack")
-        .map(|value| value.trim().replace(' ', "+"))
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::BAD_REQUEST,
-                "Bad Request",
-                "Missing encodedTrack parameter.",
-                PATH,
-            )
-        })?;
-    let track = Track::decode(&encoded).map_err(|error| {
-        api_error(
-            StatusCode::BAD_REQUEST,
-            "Bad Request",
-            &format!("Invalid encoded track: {error}"),
-            PATH,
-        )
-    })?;
-    // WhimsLink has lyrics, not video captions.
-    if matches!(
-        query.get("type").map(|t| t.to_lowercase()).as_deref(),
-        Some("onlycaptions" | "captions")
-    ) {
-        return Ok(Json(json!({"loadType": "empty", "data": {}})));
-    }
-    let source = query.get("source").map(String::as_str);
-    Ok(Json(
-        state
-            .lyrics
-            .load(&crate::lyrics::Query::from_track(&track), source)
-            .await,
-    ))
-}
-
-fn lyrics_target(
-    state: &AppState,
-    session_id: &str,
-    guild_id: &str,
-    path: &str,
-) -> Result<String, ApiError> {
-    if guild_id.len() < 17 || guild_id.len() > 20 || !guild_id.chars().all(|c| c.is_ascii_digit()) {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "Bad Request",
-            "Invalid path parameters",
-            path,
-        ));
-    }
-    let key = players::key(session_id, guild_id);
-    if state.players.get(&key).is_none() {
-        return Err(api_error(
-            StatusCode::NOT_FOUND,
-            "Not Found",
-            "Player not found",
-            path,
-        ));
-    }
-    Ok(key)
-}
-
-/// POST /v4/sessions/{sessionId}/players/{guildId}/lyrics/subscribe
-pub async fn subscribe_lyrics(
-    State(state): State<Arc<AppState>>,
-    Path((session_id, guild_id)): Path<(String, String)>,
-) -> Result<StatusCode, ApiError> {
-    let path = format!("/v4/sessions/{session_id}/players/{guild_id}/lyrics/subscribe");
-    let key = lyrics_target(&state, &session_id, &guild_id, &path)?;
-    state.lyrics.subscribe(&key);
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// DELETE /v4/sessions/{sessionId}/players/{guildId}/lyrics/subscribe
-pub async fn unsubscribe_lyrics(
-    State(state): State<Arc<AppState>>,
-    Path((session_id, guild_id)): Path<(String, String)>,
-) -> Result<StatusCode, ApiError> {
-    let path = format!("/v4/sessions/{session_id}/players/{guild_id}/lyrics/subscribe");
-    let key = lyrics_target(&state, &session_id, &guild_id, &path)?;
-    state.lyrics.unsubscribe(&key);
-    Ok(StatusCode::NO_CONTENT)
+fn source_managers(state: &AppState) -> Vec<&'static str> {
+    let mut names = vec!["youtube", "spotify"];
+    names.extend(state.sources.names());
+    names
 }
 
 #[cfg(test)]
@@ -1031,9 +812,7 @@ mod window_tests {
     use super::*;
 
     fn playlist(count: usize, total: Option<usize>) -> Value {
-        let tracks: Vec<Value> = (0..count)
-            .map(|i| json!({"info": {"identifier": i.to_string()}}))
-            .collect();
+        let tracks: Vec<Value> = (0..count).map(|i| json!({"info": {"identifier": i.to_string()}})).collect();
         let mut plugin = json!({});
         if let Some(total) = total {
             plugin["totalTracks"] = json!(total);
@@ -1087,10 +866,7 @@ mod window_tests {
 
     #[test]
     fn past_the_end_is_empty_and_no_window_changes_nothing() {
-        assert_eq!(
-            window_result(playlist(3, Some(3)), 5, None)["loadType"],
-            "empty"
-        );
+        assert_eq!(window_result(playlist(3, Some(3)), 5, None)["loadType"], "empty");
         let untouched = playlist(3, None);
         assert_eq!(window_result(untouched.clone(), 0, None), untouched);
     }
@@ -1102,33 +878,56 @@ mod window_tests {
     }
 }
 
-#[cfg(test)]
-mod track_route_tests {
-    use super::*;
-
-    #[test]
-    fn encode_then_decode_round_trips_through_the_route_helpers() {
-        let info = json!({
-            "identifier": "dQw4w9WgXcQ", "title": "Song", "author": "Artist",
-            "length": 212000, "isStream": false,
-            "uri": "https://open.spotify.com/track/abc", "artworkUrl": null,
-            "isrc": null, "sourceName": "spotify", "position": 0
-        });
-        // Both the bare info object and the { "info": ... } wrapper work.
-        let bare = track_from_info(&info).unwrap();
-        let wrapped = track_from_info(&json!({ "info": info })).unwrap();
-        assert_eq!(bare, wrapped);
-        let decoded = Track::decode(&bare.encode()).unwrap();
-        assert_eq!(decoded, bare);
+/// GET /v4/loadlyrics?encodedTrack=...&lang=...&source=...&type=...
+pub async fn load_lyrics(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    const PATH: &str = "/v4/loadlyrics";
+    let encoded = query
+        .get("encodedTrack")
+        .map(|value| value.trim().replace(' ', "+"))
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Bad Request", "Missing encodedTrack parameter.", PATH))?;
+    let track = Track::decode(&encoded)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, "Bad Request", &format!("Invalid encoded track: {error}"), PATH))?;
+    // WhimsLink has lyrics, not video captions.
+    if matches!(query.get("type").map(|t| t.to_lowercase()).as_deref(), Some("onlycaptions" | "captions")) {
+        return Ok(Json(json!({"loadType": "empty", "data": {}})));
     }
+    let source = query.get("source").map(String::as_str);
+    Ok(Json(state.lyrics.load(&crate::lyrics::Query::from_track(&track), source).await))
+}
 
-    #[test]
-    fn incomplete_track_info_is_rejected() {
-        assert!(track_from_info(&json!({ "title": "no identifier" })).is_none());
-        assert!(track_from_info(&json!({
-            "identifier": "x", "title": "t", "author": "a", "length": 1,
-            "isStream": false, "uri": 5, "sourceName": "s"
-        }))
-        .is_none());
+fn lyrics_target(state: &AppState, session_id: &str, guild_id: &str, path: &str) -> Result<String, ApiError> {
+    if guild_id.len() < 17 || guild_id.len() > 20 || !guild_id.chars().all(|c| c.is_ascii_digit()) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Bad Request", "Invalid path parameters", path));
     }
+    let key = players::key(session_id, guild_id);
+    if state.players.get(&key).is_none() {
+        return Err(api_error(StatusCode::NOT_FOUND, "Not Found", "Player not found", path));
+    }
+    Ok(key)
+}
+
+/// POST /v4/sessions/{sessionId}/players/{guildId}/lyrics/subscribe
+pub async fn subscribe_lyrics(
+    State(state): State<Arc<AppState>>,
+    Path((session_id, guild_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let path = format!("/v4/sessions/{session_id}/players/{guild_id}/lyrics/subscribe");
+    let key = lyrics_target(&state, &session_id, &guild_id, &path)?;
+    state.lyrics.subscribe(&key);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// DELETE /v4/sessions/{sessionId}/players/{guildId}/lyrics/subscribe
+pub async fn unsubscribe_lyrics(
+    State(state): State<Arc<AppState>>,
+    Path((session_id, guild_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let path = format!("/v4/sessions/{session_id}/players/{guild_id}/lyrics/subscribe");
+    let key = lyrics_target(&state, &session_id, &guild_id, &path)?;
+    state.lyrics.unsubscribe(&key);
+    Ok(StatusCode::NO_CONTENT)
 }
