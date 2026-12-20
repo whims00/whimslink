@@ -83,5 +83,9 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}-${{ github.run_attempt }}
+          # Name + body are what the launcher prints as the update's
+          # name/description when it finds this release.
+          name: build-${{ github.run_number }}-${{ github.run_attempt }}
+          generate_release_notes: true
           make_latest: true
           files: dist/*

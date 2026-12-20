@@ -64,6 +64,9 @@ fn system_color(name: &str) -> Option<Color> {
         "spotify" => GREEN_BRIGHT,
         "lyrics" => MAGENTA_BRIGHT,
         "update" => BLUE,
+        // The JS launcher (index.js) logs with this tag; keep its ANSI
+        // colour (36, cyan) and the "update" blue (34) in sync there.
+        "launcher" => Color::Ansi(36),
         "process" => RED_BRIGHT,
         "ping" => GREEN,
         _ => return None,

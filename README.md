@@ -21,7 +21,9 @@ That's the whole install:
    `index.js` with a randomly generated server password — it's printed in
    the log. Edit `config.toml` to change it (or set `WHIMSLINK_PASSWORD`).
 3. Every 10 minutes it checks for a new release, installs it in place, and
-   restarts. If a new version crashes immediately after updating, the old
+   restarts. Each check is logged (`[update]`) with the release's name and
+   description when a new version is found. If a new version crashes
+   immediately after updating, the old
    one is restored automatically. Set `WHIMSLINK_AUTO_UPDATE=false` to
    disable this and pin whatever is in `./bin`.
 

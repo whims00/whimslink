@@ -55,7 +55,68 @@ const VERSION_FILE = path.join(BIN_DIR, "version.txt");
 const PREV_FILE = path.join(BIN_DIR, "version.prev.txt");
 const BAD_FILE = path.join(BIN_DIR, "bad-version.txt");
 
-const log = (...a) => console.log("[launcher]", ...a);
+// Log lines match the binary's own logger (see src/logger.rs):
+//   [12:34:56] [update] › Checking for updates...
+// Grey timestamp, bold coloured [tag], coloured marker (› info, ✔ ok,
+// ! warn, ✖ error). Colours only on a real terminal, and never with
+// NO_COLOR — pipes/panels get the plain form, exactly like whimslink.
+// Tags: "update" (check/download/install) uses the same blue as the Rust
+// "update" tag; "launcher" (supervision) uses cyan — keep both in sync
+// with system_color() in src/logger.rs.
+const USE_COLOR = Boolean(process.stdout.isTTY) && !process.env.NO_COLOR;
+const TAG_COLORS = { update: 34, launcher: 36 }; // ANSI codes, as in logger.rs
+function timestamp() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+function paint(code, text) {
+  return USE_COLOR ? `\x1b[${code}m${text}\x1b[0m` : text;
+}
+function logLine(tag, marker, markerColor, msg) {
+  const text = String(msg).replace(/\n/g, "\n    "); // indent continuations, like logger.rs
+  const time = paint(90, `[${timestamp()}]`);
+  const label = paint(`1;${TAG_COLORS[tag] ?? 37}`, `[${tag}]`);
+  console.log(`${time} ${label} ${paint(markerColor, marker)} ${text}`);
+}
+function tagLog(tag) {
+  return {
+    info: (m) => logLine(tag, "›", 32, m),
+    ok: (m) => logLine(tag, "✔", 32, m),
+    warn: (m) => logLine(tag, "!", 33, m),
+    error: (m) => logLine(tag, "✖", 31, m),
+  };
+}
+const launcherLog = tagLog("launcher");
+const updateLog = tagLog("update");
+const currentVersion = () => read(VERSION_FILE) || "none installed";
+function formatSize(bytes) {
+  if (bytes === null || bytes === undefined) return "unknown size";
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+// "build-8-1" or, when the release has its own name, 'build-8-1 ("Big fixes")'.
+function releaseTitle(rel) {
+  const name = (rel.name || "").trim();
+  return name && name !== rel.tag_name ? `${rel.tag_name} ("${name}")` : `${rel.tag_name}`;
+}
+// Release body as one loggable line: markdown links collapse to their text
+// (no raw URLs), headings lose their #'s, and long notes are truncated so
+// auto-generated changelogs don't flood the console.
+function releaseDescription(rel) {
+  const body = (rel.body || "").replace(/\r\n?/g, "\n").trim();
+  if (!body) return "";
+  const lines = body
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => l.replace(/^#{1,6}\s*/, "").replace(/\[([^\]]+)\]\([^)]*\)/g, "$1"))
+    .slice(0, 12);
+  let text = lines.join(" ").replace(/\s+/g, " ").trim();
+  if (text.length > 600) text = text.slice(0, 597).trimEnd() + "… (truncated)";
+  return text;
+}
 const read = (f) => {
   try { return fs.readFileSync(f, "utf8").trim(); } catch { return ""; }
 };
@@ -148,6 +209,7 @@ async function download(release) {
   const expected = line.trim().split(/\s+/)[0].toLowerCase();
   const actual = crypto.createHash("sha256").update(bin).digest("hex");
   if (expected !== actual) throw new Error("checksum mismatch, refusing to install");
+  updateLog.ok(`Download complete: ${ASSET} (${formatSize(bin.length)}, SHA-256 verified).`);
   fs.mkdirSync(BIN_DIR, { recursive: true });
   fs.writeFileSync(BIN_NEW, bin);
   makeExecutable(BIN_NEW);
@@ -172,7 +234,10 @@ function swapIn(tag) {
 
 function rollback() {
   const bad = read(VERSION_FILE);
-  log(`${bad} crashed right after updating, rolling back`);
+  updateLog.warn(
+    `${bad} crashed right after updating; rolling back to ${read(PREV_FILE) || "the previous version"} ` +
+    `and marking ${bad} bad so it won't be installed again.`
+  );
   fs.writeFileSync(BAD_FILE, bad);
   if (fs.existsSync(BIN_OLD)) replaceFile(BIN_OLD, BIN);
   fs.writeFileSync(VERSION_FILE, read(PREV_FILE));
@@ -196,11 +261,11 @@ function childEnv() {
 
 function start() {
   if (!fs.existsSync(BIN)) {
-    log(`no binary at ${BIN} to start, exiting so the host restarts the launcher`);
+    launcherLog.error(`No binary at ${BIN} to start, exiting so the host restarts the launcher.`);
     process.exit(1);
   }
   makeExecutable(BIN);
-  log("starting version", read(VERSION_FILE) || "unknown");
+  launcherLog.info(`Starting whimslink ${read(VERSION_FILE) || "unknown"}...`);
   let done = false;
   const onDone = (code, sig) => {
     // A failed spawn emits "error" and may or may not also emit "exit";
@@ -210,19 +275,22 @@ function start() {
     child = null;
     if (stopping || updating) return;
     const lived = Date.now() - startedAt;
-    log(`exited (${code !== null && code !== undefined ? code : sig}) after ${Math.round(lived / 1000)}s`);
+    launcherLog.warn(
+      `whimslink exited (${code !== null && code !== undefined ? code : sig}) after ${Math.round(lived / 1000)}s.`
+    );
     if (freshlyUpdated && lived < 20000 && fs.existsSync(BIN_OLD)) rollback();
     freshlyUpdated = false;
     if (!fs.existsSync(BIN)) {
-      log("binary is gone, exiting so the host restarts the launcher (which reinstalls)");
+      launcherLog.error("Binary is gone, exiting so the host restarts the launcher (which reinstalls).");
       process.exit(1);
     }
     restartDelay = lived > 60000 ? 1000 : Math.min(restartDelay * 2, 30000);
+    launcherLog.info(`Restarting whimslink in ${restartDelay / 1000}s...`);
     setTimeout(() => { if (!stopping && !child) start(); }, restartDelay);
   };
   child = spawn(BIN, process.argv.slice(2), { cwd: ROOT, stdio: "inherit", env: childEnv() });
   startedAt = Date.now();
-  child.on("error", (e) => { log("spawn error:", e.message); onDone(null, e.message); });
+  child.on("error", (e) => { launcherLog.error(`Failed to start whimslink: ${e.message}`); onDone(null, e.message); });
   child.on("exit", (code, sig) => onDone(code, sig));
 }
 
@@ -257,26 +325,51 @@ async function checkForUpdate(initial) {
         `(supported: ${Object.values(PLATFORM_ASSETS).join(", ")})`
       );
     }
+    const current = read(VERSION_FILE);
+    updateLog.info(
+      `Checking for updates... (current: ${current || "none installed"}, latest release of ${REPO})`
+    );
     const rel = await latestRelease();
     const tag = rel.tag_name;
     if (!tag) throw new Error("latest release has no tag");
-    if (tag === read(VERSION_FILE) || tag === read(BAD_FILE)) return;
-    log("new version", tag, "found, downloading");
+    const title = releaseTitle(rel);
+    const published = rel.published_at ? `, published ${String(rel.published_at).slice(0, 10)}` : "";
+    if (tag === current) {
+      updateLog.info(`No new version available — already up to date (${title}${published}).`);
+      return;
+    }
+    if (tag === read(BAD_FILE)) {
+      updateLog.warn(
+        `Latest release ${title} crashed right after updating previously and is marked bad; skipping it.`
+      );
+      return;
+    }
+    updateLog.info(
+      `New version found: ${current ? `${current} -> ` : ""}${title}${published}.`
+    );
+    const description = releaseDescription(rel);
+    updateLog.info(description ? `Description: ${description}` : `Description: (none provided for ${tag})`);
+    updateLog.info(`Downloading update ${tag} (${ASSET})...`);
     await download(rel);
     if (!initial) {
       updating = true;
+      updateLog.info(`Installing update ${tag}: stopping ${current || "whimslink"}...`);
       await stopChild();
+    } else {
+      updateLog.info(`Installing update ${tag}...`);
     }
     swapIn(tag);
     freshlyUpdated = true;
-    log("installed", tag);
+    updateLog.ok(
+      initial ? `Installed ${title}.` : `Update installed: ${title} — restarting whimslink...`
+    );
     if (!initial) {
       updating = false;
       start();
     }
   } catch (e) {
     if (e.fatal) updateFatal = true;
-    log("update failed:", e.message);
+    updateLog.error(`Update failed: ${e.message}`);
     try { fs.unlinkSync(BIN_NEW); } catch { /* nothing downloaded */ }
     if (updating) {
       updating = false;
@@ -291,6 +384,7 @@ for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   process.on(sig, async () => {
     if (stopping) return;
     stopping = true;
+    launcherLog.info(`Received ${sig}; stopping whimslink...`);
     await stopChild();
     process.exit(0);
   });
@@ -298,9 +392,9 @@ for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
 
 (async () => {
   if (!ASSET) {
-    log(
-      `unsupported platform ${process.platform}-${process.arch}; ` +
-      `no binary is published for it (supported: ${Object.values(PLATFORM_ASSETS).join(", ")})`
+    launcherLog.error(
+      `Unsupported platform ${process.platform}-${process.arch}; ` +
+      `no binary is published for it (supported: ${Object.values(PLATFORM_ASSETS).join(", ")}).`
     );
     process.exit(1);
   }
@@ -314,15 +408,27 @@ for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
       await checkForUpdate(true);
       if (fs.existsSync(BIN)) break;
       if (updateFatal || attempt >= 5) {
-        log(updateFatal
-          ? "nothing installed and the 404 above will not fix itself by retrying, exiting"
-          : "nothing installed and the download keeps failing, exiting");
+        launcherLog.error(updateFatal
+          ? "Nothing installed and the 404 above will not fix itself by retrying, exiting."
+          : "Nothing installed and the download keeps failing, exiting.");
         process.exit(1);
       }
-      log(`retrying download in 5s (attempt ${attempt + 1}/5)`);
+      updateLog.warn(`Retrying download in 5s (attempt ${attempt + 1}/5)...`);
       await sleep(5000);
     }
   }
+  if (!AUTO_UPDATE) {
+    updateLog.info(
+      `Auto-update disabled (WHIMSLINK_AUTO_UPDATE=false); running installed version ${currentVersion()}.`
+    );
+  }
   start();
-  if (AUTO_UPDATE) setInterval(() => checkForUpdate(false), CHECK_MS);
+  if (AUTO_UPDATE) {
+    updateLog.info(
+      CHECK_MS >= 60000
+        ? `Checking for updates every ${CHECK_MS / 60000} minute(s).`
+        : `Checking for updates every ${CHECK_MS / 1000} second(s).`
+    );
+    setInterval(() => checkForUpdate(false), CHECK_MS);
+  }
 })();
