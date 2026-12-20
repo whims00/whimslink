@@ -27,6 +27,7 @@ enabled = true
 enabled = true
 
 [sources.spotify]
+enabled = true
 country = "AU"
 # Both client credentials are OPTIONAL. When both are set, official Spotify
 # client-credentials auth is tried first. Otherwise WhimsLink uses native
