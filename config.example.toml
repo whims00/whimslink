@@ -101,6 +101,9 @@ flush_interval_seconds = 60
 [logging]
 # Levels: trace, debug, info, warn, error, off
 level = "info"
+# Logs are plain lines by default (safe on Pterodactyl/VPS panels). On a real
+# local terminal you can opt into collapsing repeats + progress bars with the
+# env var WHIMSLINK_INTERACTIVE_LOGS=1 — don't set it inside a panel.
 
 # Lyrics for /v4/loadlyrics and the lyrics subscription events. Providers are
 # tried in this order and the first one with synced (timestamped) lyrics wins;

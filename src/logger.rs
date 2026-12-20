@@ -253,7 +253,12 @@ pub fn init(level: &str) {
     let subscriber = tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("info")))
         .event_format(Pretty { color, truecolor });
-    if std::io::stdout().is_terminal() {
+    // In-place redraws (indicatif) look right on a real terminal, but hosting
+    // panels such as Pterodactyl allocate a PTY whose width does not match the
+    // browser terminal, and their console keeps every redraw: each line shows
+    // up two or three times, interleaved. Plain line logging is the default;
+    // set WHIMSLINK_INTERACTIVE_LOGS=1 for the collapsing/progress display.
+    if std::io::stdout().is_terminal() && interactive_logs_enabled() {
         let output = InteractiveOutput::new(
             MultiProgress::with_draw_target(ProgressDrawTarget::stdout()),
             Pretty { color, truecolor },
@@ -265,6 +270,19 @@ pub fn init(level: &str) {
     } else {
         subscriber.init();
     }
+}
+
+fn interactive_logs_enabled() -> bool {
+    std::env::var("WHIMSLINK_INTERACTIVE_LOGS")
+        .map(|value| interactive_flag(&value))
+        .unwrap_or(false)
+}
+
+fn interactive_flag(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    )
 }
 
 static INTERACTIVE_OUTPUT: OnceLock<InteractiveOutput> = OnceLock::new();
@@ -649,6 +667,19 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn interactive_logs_are_opt_in_only() {
+        // Panel PTYs (Pterodactyl etc.) report is_terminal() but garble
+        // indicatif's in-place redraws, so the default must stay plain.
+        assert!(interactive_flag("1"));
+        assert!(interactive_flag("True"));
+        assert!(interactive_flag(" yes "));
+        assert!(!interactive_flag(""));
+        assert!(!interactive_flag("0"));
+        assert!(!interactive_flag("false"));
+        assert!(!interactive_flag("anything"));
     }
 
     #[test]
