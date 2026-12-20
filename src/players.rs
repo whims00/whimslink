@@ -15,18 +15,30 @@ pub struct Player {
     pub session_id: String,
     pub guild_id: String,
     pub track: Option<Track>,
-    /// The client's own `encoded` string for `track`, echoed back to it.
-    /// Stored separately because the resolved audio `track` may differ from
-    /// the track (e.g. a Spotify track) the client asked to play.
+    /// The exact `encoded` string the client sent, echoed back in events like
+    /// Lavalink does so clients can match events to their own queue.
     pub encoded: Option<String>,
-    /// The client's `userData` for `track`; `{}` until a track is sent.
+    /// `userData` the client attached to the track, also echoed back.
     pub user_data: Value,
+    /// The upcoming track, sent ahead of time so it can be crossfaded into.
+    pub next_track: Option<NextSlot>,
+    /// This player's crossfade settings. `None` means the server default.
+    pub crossfade: Option<crate::playback::crossfade::Settings>,
     pub volume: u64,
     pub paused: bool,
     pub voice_endpoint: Option<String>,
     pub position_ms: u64,
     pub connected: bool,
     pub updated_at: Instant,
+}
+
+/// A track queued to play after the current one.
+#[derive(Debug, Clone)]
+pub struct NextSlot {
+    pub track: Track,
+    /// The `encoded` string exactly as the client sent it.
+    pub encoded: String,
+    pub user_data: Value,
 }
 
 #[derive(Default)]
@@ -39,6 +51,20 @@ pub fn key(session_id: &str, guild_id: &str) -> String {
 }
 
 impl Players {
+    /// The next track took over (crossfade or gapless advance): it is now the
+    /// player's current track.
+    pub fn set_current_track(&self, key: &str, track: Track, encoded: String, user_data: Value) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(player) = inner.get_mut(key) {
+            player.track = Some(track);
+            player.encoded = Some(encoded);
+            player.user_data = user_data;
+            player.next_track = None;
+            player.position_ms = 0;
+            player.updated_at = Instant::now();
+        }
+    }
+
     /// Inserts or updates a player. The registry is bounded by `max_players`;
     /// when it is full the least recently updated player is evicted instead of
     /// refusing the new one, so an abandoned session can never permanently
@@ -122,21 +148,6 @@ impl Players {
             .collect()
     }
 
-    /// Clears the current track after it ended (finished or failed), matching
-    /// Lavalink: `GET player` then reports `track: null, position: 0` instead
-    /// of a finished track frozen at its final position, which polling clients
-    /// would otherwise read as "still playing" forever.
-    pub fn clear_track(&self, key: &str) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(player) = inner.get_mut(key) {
-            player.track = None;
-            player.encoded = None;
-            player.user_data = json!({});
-            player.position_ms = 0;
-            player.updated_at = Instant::now();
-        }
-    }
-
     /// Updates the live playback state reported to the client.
     pub fn set_playback(
         &self,
@@ -159,19 +170,16 @@ impl Players {
 
 impl Player {
     pub fn to_json(&self) -> Value {
-        let track = self.track.as_ref().map(|track| {
-            let mut value = track.to_json();
-            // Echo the client's own encoded string and userData, not the
-            // resolved audio track's.
-            if let Some(encoded) = &self.encoded {
-                value["encoded"] = json!(encoded);
-            }
-            value["userData"] = self.user_data.clone();
-            value
-        });
         json!({
             "guildId": self.guild_id,
-            "track": track,
+            "track": self.track.as_ref().map(|track| {
+                let mut value = track.to_json();
+                if let Some(encoded) = &self.encoded {
+                    value["encoded"] = json!(encoded);
+                }
+                value["userData"] = self.user_data.clone();
+                value
+            }),
             "volume": self.volume,
             "paused": self.paused,
             "state": {
@@ -202,6 +210,8 @@ mod tests {
             track: None,
             encoded: None,
             user_data: json!({}),
+            next_track: None,
+            crossfade: None,
             volume: 100,
             paused: false,
             voice_endpoint: None,
@@ -244,37 +254,6 @@ mod tests {
         again.volume = 40;
         players.update(again, 1);
         assert_eq!(players.get(&key("s", "1")).unwrap().volume, 40);
-    }
-
-    #[test]
-    fn clear_track_drops_the_finished_track_and_rewinds() {
-        let players = Players::default();
-        let mut player = player("s", "1");
-        player.track = Some(crate::sources::track::Track::decode(
-            &crate::sources::track::Track {
-                identifier: "abc123".into(),
-                title: "T".into(),
-                author: "A".into(),
-                length: 180_000,
-                is_stream: false,
-                uri: None,
-                artwork_url: None,
-                isrc: None,
-                source_name: "youtube".into(),
-            }
-            .encode(),
-        )
-        .unwrap());
-        player.position_ms = 180_000;
-        players.update(player, 10);
-        players.clear_track(&key("s", "1"));
-        let cleared = players.get(&key("s", "1")).unwrap();
-        assert!(cleared.track.is_none());
-        assert_eq!(cleared.position_ms, 0);
-        let json = cleared.to_json();
-        assert!(json["track"].is_null());
-        assert_eq!(json["state"]["position"], 0);
-        assert_eq!(players.playing_len(), 0);
     }
 
     #[test]

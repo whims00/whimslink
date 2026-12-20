@@ -59,12 +59,7 @@ pub async fn handler(
 }
 
 fn new_session_id() -> String {
-    Uuid::new_v4()
-        .simple()
-        .to_string()
-        .chars()
-        .take(16)
-        .collect()
+    Uuid::new_v4().simple().to_string().chars().take(16).collect()
 }
 
 async fn run_socket(
@@ -103,8 +98,7 @@ async fn run_socket(
         );
     }
 
-    let ready =
-        json!({ "op": "ready", "resumed": is_resumed, "sessionId": session_id }).to_string();
+    let ready = json!({ "op": "ready", "resumed": is_resumed, "sessionId": session_id }).to_string();
     let mut alive = socket.send(Message::Text(ready)).await.is_ok();
     if alive {
         // Events that happened while the client was away come right after ready.
@@ -158,43 +152,12 @@ async fn run_socket(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        config::Config, lyrics, metrics, playback, players, sessions, sources, sponsorblock, voice,
-    };
     use serde_json::Value;
-    use std::time::{Duration, Instant};
-    use tokio_tungstenite::{
-        connect_async, tungstenite::client::IntoClientRequest,
-        tungstenite::Message as ClientMessage,
-    };
+    use std::time::Duration;
+    use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest, tungstenite::Message as ClientMessage};
 
     fn test_state() -> Arc<AppState> {
-        let config = Config::default();
-        let spotify = sources::spotify::SpotifySource::new(
-            &config.sources.spotify,
-            &config.resolve,
-            &config.cache,
-        )
-        .expect("spotify source");
-        let youtube = sources::youtube::YoutubeSource::new(false, &config.resolve, &config.cache);
-        let state = Arc::new(AppState {
-            spotify,
-            youtube,
-            sources: sources::ExtraSources::new(&config.sources),
-            players: Arc::new(players::Players::default()),
-            voice: voice::VoiceManager::default(),
-            playback: playback::PlaybackManager::default(),
-            sponsorblock: sponsorblock::SponsorBlock::new(config.sponsorblock.clone()),
-            lyrics: lyrics::Lyrics::new(&config.lyrics.providers),
-            sessions: sessions::Sessions::default(),
-            metrics: metrics::SystemMetrics::new().expect("metrics"),
-            network: crate::network::NetworkMetrics::new(),
-            network_traffic: crate::network::NetworkTrafficMetrics::new(),
-            started_at: Instant::now(),
-            config,
-        });
-        crate::install_session_cleanup(&state);
-        state
+        crate::test_state()
     }
 
     async fn serve(state: Arc<AppState>) -> std::net::SocketAddr {
@@ -207,20 +170,12 @@ mod tests {
         addr
     }
 
-    type Client = tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >;
+    type Client = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
     /// Connects like a Lavalink client does, returning the socket, the
     /// `Session-Resumed` header and the `ready` message.
-    async fn connect(
-        addr: std::net::SocketAddr,
-        password: &str,
-        session: Option<&str>,
-    ) -> (Client, String, Value) {
-        let mut request = format!("ws://{addr}/v4/websocket")
-            .into_client_request()
-            .unwrap();
+    async fn connect(addr: std::net::SocketAddr, password: &str, session: Option<&str>) -> (Client, String, Value) {
+        let mut request = format!("ws://{addr}/v4/websocket").into_client_request().unwrap();
         let headers = request.headers_mut();
         headers.insert("Authorization", password.parse().unwrap());
         headers.insert("User-Id", "42".parse().unwrap());
@@ -252,13 +207,7 @@ mod tests {
         }
     }
 
-    async fn configure(
-        addr: std::net::SocketAddr,
-        password: &str,
-        session: &str,
-        resuming: bool,
-        timeout: u64,
-    ) {
+    async fn configure(addr: std::net::SocketAddr, password: &str, session: &str, resuming: bool, timeout: u64) {
         let response = reqwest::Client::new()
             .patch(format!("http://{addr}/v4/sessions/{session}"))
             .header("Authorization", password)
@@ -297,28 +246,13 @@ mod tests {
 
         // The connection drops without a goodbye, like a network blip.
         drop(socket);
-        wait_until("the session to be marked as waiting", || {
-            state.sessions.can_resume(&session, "42")
-        })
-        .await;
-        assert_eq!(
-            state.sessions.len(),
-            1,
-            "the session must survive the disconnect"
-        );
+        wait_until("the session to be marked as waiting", || state.sessions.can_resume(&session, "42")).await;
+        assert_eq!(state.sessions.len(), 1, "the session must survive the disconnect");
 
         // Things that happen while the client is away.
-        state.sessions.send(
-            &session,
-            json!({"op": "event", "type": "TrackEndEvent", "guildId": "1"}),
-        );
-        state
-            .sessions
-            .send(&session, json!({"op": "playerUpdate", "guildId": "1"}));
-        state.sessions.send(
-            &session,
-            json!({"op": "event", "type": "TrackStartEvent", "guildId": "1"}),
-        );
+        state.sessions.send(&session, json!({"op": "event", "type": "TrackEndEvent", "guildId": "1"}));
+        state.sessions.send(&session, json!({"op": "playerUpdate", "guildId": "1"}));
+        state.sessions.send(&session, json!({"op": "event", "type": "TrackStartEvent", "guildId": "1"}));
 
         let (mut socket, header, ready) = connect(addr, &password, Some(&session)).await;
         assert_eq!(header, "true");
@@ -328,17 +262,12 @@ mod tests {
         assert_eq!(next_json(&mut socket).await["type"], "TrackStartEvent");
 
         // And it is a live session again.
-        state
-            .sessions
-            .send(&session, json!({"op": "event", "type": "LiveEvent"}));
+        state.sessions.send(&session, json!({"op": "event", "type": "LiveEvent"}));
         assert_eq!(next_json(&mut socket).await["type"], "LiveEvent");
 
         // Closing it politely this time still keeps the session for resuming.
         socket.close(None).await.ok();
-        wait_until("the session to wait again", || {
-            state.sessions.can_resume(&session, "42")
-        })
-        .await;
+        wait_until("the session to wait again", || state.sessions.can_resume(&session, "42")).await;
     }
 
     #[tokio::test]
@@ -369,10 +298,7 @@ mod tests {
         let session = ready["sessionId"].as_str().unwrap().to_string();
         configure(addr, &password, &session, true, 1).await;
         drop(socket);
-        wait_until("the session to start waiting", || {
-            state.sessions.can_resume(&session, "42")
-        })
-        .await;
+        wait_until("the session to start waiting", || state.sessions.can_resume(&session, "42")).await;
         tokio::time::sleep(Duration::from_millis(1_400)).await;
         assert_eq!(state.sessions.len(), 0);
 

@@ -3,16 +3,15 @@ mod api;
 mod cache;
 mod config;
 mod logger;
-mod lyrics;
 mod metrics;
-mod network;
-mod playback;
 mod players;
+mod playback;
 mod sessions;
-pub mod sources;
+mod lyrics;
 mod sponsorblock;
 mod voice;
 mod ytstream;
+pub mod sources;
 
 use std::{
     sync::Arc,
@@ -25,42 +24,63 @@ pub struct AppState {
     pub config: config::Config,
     pub spotify: sources::spotify::SpotifySource,
     pub youtube: sources::youtube::YoutubeSource,
+    pub sources: sources::ExtraSources,
     pub players: Arc<players::Players>,
     pub voice: voice::VoiceManager,
     pub playback: playback::PlaybackManager,
-    pub sessions: sessions::Sessions,
-    pub metrics: Arc<metrics::SystemMetrics>,
-    pub network: Arc<network::NetworkMetrics>,
-    pub network_traffic: Arc<network::NetworkTrafficMetrics>,
-    pub started_at: Instant,
-    pub sources: sources::ExtraSources,
     pub sponsorblock: sponsorblock::SponsorBlock,
     pub lyrics: lyrics::Lyrics,
+    pub sessions: sessions::Sessions,
+    pub metrics: Arc<metrics::SystemMetrics>,
+    pub started_at: Instant,
+}
+
+/// A fully assembled app for tests, with the default configuration.
+#[cfg(test)]
+pub(crate) fn test_state() -> Arc<AppState> {
+    let config = config::Config::default();
+    let spotify = sources::spotify::SpotifySource::new(&config.sources.spotify, &config.resolve, &config.cache)
+        .expect("spotify source");
+    let youtube = sources::youtube::YoutubeSource::new(false, &config.resolve, &config.cache);
+    let state = Arc::new(AppState {
+        spotify,
+        youtube,
+        sources: sources::ExtraSources::new(&config.sources),
+        players: Arc::new(players::Players::default()),
+        voice: voice::VoiceManager::default(),
+        playback: playback::PlaybackManager::default(),
+        sponsorblock: sponsorblock::SponsorBlock::new(config.sponsorblock.clone()),
+        lyrics: lyrics::Lyrics::new(&config.lyrics.providers),
+        sessions: sessions::Sessions::default(),
+        metrics: metrics::SystemMetrics::new().expect("metrics"),
+        started_at: std::time::Instant::now(),
+        config,
+    });
+    install_session_cleanup(&state);
+    state
 }
 
 /// When a session is gone for good (its socket closed without resuming, or the
 /// resume window ran out) everything it owns is released here.
 pub(crate) fn install_session_cleanup(state: &Arc<AppState>) {
     let weak = Arc::downgrade(state);
-    state
-        .sessions
-        .set_cleanup(Arc::new(move |session_id: &str| {
-            let Some(state) = weak.upgrade() else { return };
-            let players = state.players.remove_session(session_id);
-            let voice = state.voice.remove_lavalink_session(session_id);
-            state.playback.remove_session(session_id);
-            info!(
-                tag = "ws",
-                "Released session {session_id}: {players} player(s), {voice} voice connection(s)."
-            );
-        }));
+    state.sessions.set_cleanup(Arc::new(move |session_id: &str| {
+        let Some(state) = weak.upgrade() else { return };
+        let players = state.players.remove_session(session_id);
+        let voice = state.voice.remove_lavalink_session(session_id);
+        state.playback.remove_session(session_id);
+        info!(
+            tag = "ws",
+            "Released session {session_id}: {players} player(s), {voice} voice connection(s)."
+        );
+    }));
 }
 
 #[tokio::main]
 async fn main() {
     let boot = Instant::now();
 
-    let (config, created, generated_password, config_updated) = match config::Config::load() {
+    let (config, created) = match config::Config::load() {
         Ok(v) => v,
         Err(e) => {
             logger::early_error("config", &e);
@@ -74,10 +94,6 @@ async fn main() {
         "whimslink {} starting.",
         env!("CARGO_PKG_VERSION")
     );
-    let network_metrics = network::NetworkMetrics::new();
-    tokio::spawn(network::monitor_speed_with_metrics(network_metrics.clone()));
-    let network_traffic_metrics = network::NetworkTrafficMetrics::new();
-    tokio::spawn(network::monitor_traffic(network_traffic_metrics.clone()));
 
     if created {
         warn!(
@@ -88,44 +104,12 @@ async fn main() {
     } else {
         info!(tag = "config", "Loaded {}.", config::CONFIG_PATH);
     }
-    if config_updated {
-        info!(
+    if config.server.password == config::DEFAULT_PASSWORD {
+        warn!(
             tag = "config",
-            "Reconciled {} with the embedded config template.",
-            config::CONFIG_PATH
+            "Default password in use, change it before exposing this server."
         );
     }
-    if let Some(password) = generated_password {
-        logger::generated_password_notice(&password, config::CONFIG_PATH);
-    }
-    let password_hint: String = config.server.password.chars().take(5).collect();
-    // Startup links should be ones a remote client can actually use: on a
-    // VPS that is the public address, not 127.0.0.1 or the container/LAN IP.
-    // Auto-detection is a short best-effort lookup, skipped entirely when a
-    // public host is configured explicitly (server.public_host /
-    // WHIMSLINK_PUBLIC_HOST) or the bind host is a specific address.
-    let wildcard_bind = matches!(config.server.host.as_str(), "0.0.0.0" | "::");
-    let detected_public = if wildcard_bind && config.server.public_host.trim().is_empty() {
-        network::public_ip().await
-    } else {
-        None
-    };
-    let hosts = network::advertised_hosts(
-        &config.server.host,
-        &config.server.public_host,
-        detected_public,
-    );
-    for (kind, host) in &hosts {
-        info!(
-            tag = "connection",
-            "HTTP ({kind}): http://{host}:{}", config.server.port
-        );
-        info!(
-            tag = "connection",
-            "WebSocket ({kind}): ws://{host}:{}/v4/websocket", config.server.port
-        );
-    }
-    info!(tag = "connection", "Password hint: {password_hint}***");
 
     let yt = &config.sources.youtube;
     if yt.enabled {
@@ -140,7 +124,7 @@ async fn main() {
         let auth = sources::spotify::describe_auth(sp);
         info!(
             tag = "sources",
-            "Spotify enabled ({}; {}).", sp.country, auth
+            "Spotify enabled (market {}, auth: {auth}).", sp.country
         );
         if sp.client_id.is_empty() != sp.client_secret.is_empty() {
             warn!(
@@ -154,35 +138,6 @@ async fn main() {
                 "Spotify external auth is enabled over plain HTTP; consider an HTTPS endpoint."
             );
         }
-    }
-    let sc = &config.sources.soundcloud;
-    if sc.enabled {
-        let client_id = if sc.client_id.trim().is_empty() {
-            "auto"
-        } else {
-            "configured"
-        };
-        info!(
-            tag = "sources",
-            "SoundCloud enabled ({client_id} client ID)."
-        );
-    } else {
-        info!(tag = "sources", "SoundCloud disabled.");
-    }
-    if config.sources.deezer.enabled {
-        info!(tag = "sources", "Deezer enabled (YouTube audio fallback).");
-    } else {
-        info!(tag = "sources", "Deezer disabled.");
-    }
-    if config.sources.bandcamp.enabled {
-        info!(tag = "sources", "Bandcamp enabled.");
-    } else {
-        info!(tag = "sources", "Bandcamp disabled.");
-    }
-    if config.sources.audiomack.enabled {
-        info!(tag = "sources", "Audiomack enabled.");
-    } else {
-        info!(tag = "sources", "Audiomack disabled.");
     }
     info!(
         tag = "player",
@@ -229,7 +184,6 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let metrics_sampler = tokio::spawn(metrics::monitor(metrics.clone()));
     let spotify = match sources::spotify::SpotifySource::new(
         &config.sources.spotify,
         &config.resolve,
@@ -249,10 +203,10 @@ async fn main() {
         &config.resolve,
         &config.cache,
     );
-    let extra_sources = sources::ExtraSources::new(&config.sources);
-    let sponsorblock = sponsorblock::SponsorBlock::new(config.sponsorblock.clone());
     let voice = voice::VoiceManager::default();
     let playback = playback::PlaybackManager::default();
+    let sponsorblock = sponsorblock::SponsorBlock::new(config.sponsorblock.clone());
+    let extra_sources = sources::ExtraSources::new(&config.sources);
     let lyrics = lyrics::Lyrics::new(&config.lyrics.providers);
     let state = Arc::new(AppState {
         config,
@@ -261,15 +215,14 @@ async fn main() {
         players: Arc::new(players::Players::default()),
         voice,
         playback,
-        sessions: sessions::Sessions::default(),
-        metrics,
-        network: network_metrics,
-        network_traffic: network_traffic_metrics,
-        started_at: Instant::now(),
-        sources: extra_sources,
         sponsorblock,
         lyrics,
+        sources: extra_sources,
+        sessions: sessions::Sessions::default(),
+        metrics,
+        started_at: Instant::now(),
     });
+
     install_session_cleanup(&state);
 
     if state.config.audio.enabled {
@@ -319,18 +272,6 @@ async fn main() {
         tag = "http",
         "Dashboard available at http://127.0.0.1:{}/.", state.config.server.port
     );
-    // Under the local line, the address other people (e.g. a bot connecting
-    // to this node on a VPS) should actually use — only when one was found
-    // or configured, so loopback-only setups don't print it twice.
-    if let Some((kind, host)) = hosts.first() {
-        if (*kind == "public" || *kind == "configured") && host != "127.0.0.1" {
-            info!(
-                tag = "http",
-                "Dashboard available at http://{}:{}/ :D (public/VPS address — use this one from outside this machine)",
-                host, state.config.server.port
-            );
-        }
-    }
     info!(
         tag = "boot",
         ok = true,
@@ -345,10 +286,8 @@ async fn main() {
         error!(tag = "http", "Server error: {e}.");
     }
     maintenance.abort();
-    metrics_sampler.abort();
     state.youtube.flush_cache();
     info!(tag = "boot", ok = true, "Stopped.");
-    logger::flush();
 }
 
 /// Resolves on Ctrl+C or SIGTERM (the launcher sends SIGTERM when it updates us).
