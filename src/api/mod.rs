@@ -8,7 +8,7 @@ use axum::{
     http::{header, Method, StatusCode},
     middleware::{self, Next},
     response::Response,
-    routing::{get, patch, post},
+    routing::{get, post},
     Router,
 };
 use std::sync::Arc;
@@ -42,7 +42,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/v4/encodedtracks", post(rest::encode_tracks))
         .route("/v4/encodetracks", post(rest::encode_tracks))
-        .route("/v4/sessions/:session_id", patch(rest::update_session))
+        .route(
+            "/v4/sessions/:session_id",
+            get(rest::get_session).patch(rest::update_session),
+        )
         .route("/v4/sessions/:session_id/players", get(rest::get_players))
         .route(
             "/v4/sessions/:session_id/players/:guild_id",

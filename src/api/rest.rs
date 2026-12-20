@@ -429,23 +429,43 @@ pub struct SessionUpdate {
 }
 
 /// PATCH /v4/sessions/{sessionId}
-/// Shoukaku sends this right after "ready" to configure session resuming.
-/// We only echo the settings back for now, real resuming comes later.
+/// Shoukaku sends this right after "ready" to configure session resuming:
+/// whether the session survives a dropped socket, and for how long.
 pub async fn update_session(
     State(state): State<Arc<AppState>>,
     Path(session_id): Path<String>,
     Json(body): Json<SessionUpdate>,
-) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    if !state.sessions.contains(&session_id) {
-        return Err(unknown_session(&session_id, None));
-    }
-    let resuming = body.resuming.unwrap_or(false);
-    let timeout = body.timeout.unwrap_or(60);
+) -> Result<Json<Value>, ApiError> {
+    let (resuming, timeout) = state
+        .sessions
+        .configure(&session_id, body.resuming, body.timeout)
+        .ok_or_else(|| session_not_found(&session_id))?;
     info!(
         tag = "ws",
         "Session {session_id} configured: resuming {resuming}, timeout {timeout}s."
     );
     Ok(Json(json!({ "resuming": resuming, "timeout": timeout })))
+}
+
+/// GET /v4/sessions/{sessionId}
+pub async fn get_session(
+    State(state): State<Arc<AppState>>,
+    Path(session_id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let (resuming, timeout) = state
+        .sessions
+        .settings(&session_id)
+        .ok_or_else(|| session_not_found(&session_id))?;
+    Ok(Json(json!({ "resuming": resuming, "timeout": timeout })))
+}
+
+fn session_not_found(session_id: &str) -> ApiError {
+    api_error(
+        StatusCode::NOT_FOUND,
+        "Not Found",
+        "The provided sessionId doesn't exist.",
+        &format!("/v4/sessions/{session_id}"),
+    )
 }
 
 fn flag(map: &HashMap<String, String>, name: &str) -> bool {
@@ -918,6 +938,7 @@ pub async fn delete_sponsorblock(
 
 /// GET /v4/loadlyrics?encodedTrack=...&lang=...&source=...&type=...
 pub async fn load_lyrics(
+    State(state): State<Arc<AppState>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     const PATH: &str = "/v4/loadlyrics";
@@ -941,18 +962,6 @@ pub async fn load_lyrics(
             PATH,
         )
     })?;
-    if let Some(source) = query
-        .get("source")
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
-    {
-        if source != crate::lyrics::PROVIDER {
-            return Ok(Json(json!({
-                "loadType": "error",
-                "data": {"message": format!("Lyrics source '{source}' is not available."), "severity": "common"}
-            })));
-        }
-    }
     // WhimsLink has lyrics, not video captions.
     if matches!(
         query.get("type").map(|t| t.to_lowercase()).as_deref(),
@@ -960,8 +969,12 @@ pub async fn load_lyrics(
     ) {
         return Ok(Json(json!({"loadType": "empty", "data": {}})));
     }
+    let source = query.get("source").map(String::as_str);
     Ok(Json(
-        crate::lyrics::load(&crate::lyrics::Query::from_track(&track)).await,
+        state
+            .lyrics
+            .load(&crate::lyrics::Query::from_track(&track), source)
+            .await,
     ))
 }
 

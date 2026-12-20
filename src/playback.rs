@@ -46,7 +46,7 @@ pub struct PlaybackContext {
     pub players: Arc<Players>,
     pub audio: AudioConfig,
     pub sponsorblock: crate::sponsorblock::SponsorBlock,
-    pub lyrics: crate::lyrics::Subscriptions,
+    pub lyrics: crate::lyrics::Lyrics,
     pub sources: crate::sources::ExtraSources,
 }
 
@@ -377,6 +377,7 @@ enum LyricsSlot {
     Loading,
     Found {
         synced: bool,
+        provider: String,
         lines: Vec<crate::lyrics::Line>,
     },
     Missing,
@@ -594,12 +595,19 @@ impl TrackTask {
                 *guard = LyricsSlot::Loading;
                 let query = crate::lyrics::Query::from_track(&self.track);
                 let slot = self.lyrics_slot.clone();
+                let lyrics = self.context.lyrics.clone();
                 tokio::spawn(async move {
-                    let result = crate::lyrics::load(&query).await;
+                    let result = lyrics.load(&query, None).await;
+                    let provider = result["data"]["provider"]
+                        .as_str()
+                        .unwrap_or("unknown")
+                        .to_string();
                     let next = match crate::lyrics::lines_from_result(&result) {
-                        Some((synced, lines)) if !lines.is_empty() => {
-                            LyricsSlot::Found { synced, lines }
-                        }
+                        Some((synced, lines)) if !lines.is_empty() => LyricsSlot::Found {
+                            synced,
+                            provider,
+                            lines,
+                        },
                         _ => LyricsSlot::Missing,
                     };
                     *slot.lock().unwrap_or_else(|e| e.into_inner()) = next;
@@ -615,7 +623,11 @@ impl TrackTask {
                     );
                 }
             }
-            LyricsSlot::Found { synced, lines } => {
+            LyricsSlot::Found {
+                synced,
+                provider,
+                lines,
+            } => {
                 if !self.lyrics_announced {
                     self.lyrics_announced = true;
                     self.lyrics_index = None;
@@ -627,7 +639,7 @@ impl TrackTask {
                             "guildId": self.guild_id,
                             "lyrics": {
                                 "sourceName": self.track.source_name,
-                                "provider": crate::lyrics::PROVIDER,
+                                "provider": provider,
                                 "synced": synced,
                                 "text": lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n"),
                                 "lines": lines.iter().map(crate::lyrics::playback_line).collect::<Vec<_>>(),

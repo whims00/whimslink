@@ -22,6 +22,25 @@ pub struct Config {
     pub audio: AudioConfig,
     pub logging: LoggingConfig,
     pub sponsorblock: crate::sponsorblock::SponsorBlockConfig,
+    pub lyrics: LyricsConfig,
+}
+
+/// Lyrics providers, tried in this order until one has synced lyrics.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LyricsConfig {
+    pub providers: Vec<String>,
+}
+
+impl Default for LyricsConfig {
+    fn default() -> Self {
+        Self {
+            providers: crate::lyrics::ALL_PROVIDERS
+                .iter()
+                .map(|name| name.to_string())
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
