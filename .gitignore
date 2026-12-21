@@ -5,3 +5,6 @@ config.toml
 whimslink.toml
 whimslink.log
 whimslink-cache.json
+
+# macOS
+.DS_Store
