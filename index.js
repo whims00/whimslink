@@ -63,7 +63,9 @@ const BAD_FILE = path.join(BIN_DIR, "bad-version.txt");
 // Tags: "update" (check/download/install) uses the same blue as the Rust
 // "update" tag; "launcher" (supervision) uses cyan — keep both in sync
 // with system_color() in src/logger.rs.
-const USE_COLOR = Boolean(process.stdout.isTTY) && !process.env.NO_COLOR;
+// Presence of NO_COLOR disables colour even when its value is empty, matching
+// no-color.org and the Rust logger's `var_os("NO_COLOR").is_none()` check.
+const USE_COLOR = Boolean(process.stdout.isTTY) && process.env.NO_COLOR === undefined;
 const TAG_COLORS = { update: 34, launcher: 36 }; // ANSI codes, as in logger.rs
 function timestamp() {
   const d = new Date();
