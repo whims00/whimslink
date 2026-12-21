@@ -5,3 +5,4 @@ config.toml
 whimslink.toml
 whimslink.log
 whimslink-cache.json
+.DS_Store
