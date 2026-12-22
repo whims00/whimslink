@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#0a0a0a">
   <meta name="panel-rev" content="__WHIMSLINK_PANEL_REV__">
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='%23a78bfa'/><stop offset='.55' stop-color='%237c3aed'/><stop offset='1' stop-color='%236d28d9'/></linearGradient></defs><rect width='32' height='32' rx='8' fill='url(%23g)'/><g fill='none' stroke='%23fff' stroke-width='2.6'><rect x='5' y='13' width='11.5' height='8.8' rx='4.4' transform='rotate(-55 10.75 17.4)'/><rect x='15.5' y='9.8' width='10.5' height='8' rx='4' transform='rotate(-14 20.75 13.8)'/></g></svg>">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='%23a78bfa'/><stop offset='.55' stop-color='%237c3aed'/><stop offset='1' stop-color='%236d28d9'/></linearGradient><mask id='m' maskUnits='userSpaceOnUse' x='0' y='0' width='64' height='64'><rect width='64' height='64' fill='%23fff'/><g fill='%23000'><rect x='22.2' y='24.2' width='7.6' height='15.6' rx='3.8'/><rect x='28.2' y='20.2' width='7.6' height='23.6' rx='3.8'/><rect x='34.2' y='24.2' width='7.6' height='15.6' rx='3.8'/></g></mask></defs><rect width='64' height='64' rx='15' fill='url(%23g)'/><g mask='url(%23m)' fill='none' stroke='%23fff' stroke-width='8'><g transform='rotate(-45 22 42)'><rect x='8.5' y='32.5' width='27' height='19' rx='9.5'/></g><g transform='rotate(-45 42 22)'><rect x='28.5' y='12.5' width='27' height='19' rx='9.5'/></g></g><g fill='%23fff'><rect x='24' y='26' width='4' height='12' rx='2'/><rect x='30' y='22' width='4' height='20' rx='2'/><rect x='36' y='26' width='4' height='12' rx='2'/></g></svg>">
   <title>WhimsLink · Node</title>
   <script>
     // Pick light or dark before first paint, the way console.altare.gg does (stored choice, else system).
@@ -475,8 +475,10 @@
   </style>
 </head>
 <body>
-  <!-- WhimsLink logo: two chain links bent along a sound wave, on the brand-violet tile.
-       Defined once here and reused in the header and login card below. -->
+  <!-- WhimsLink logo: two interlocking chain links with sound-wave bars at the joint,
+       white on the brand-violet tile (the bars are masked out of the links with a small
+       gap so they read as separate pieces). Defined once here and reused in the header
+       and login card below; assets/logo.svg is the same artwork as a standalone file. -->
   <svg width="0" height="0" style="position:absolute" aria-hidden="true">
     <defs>
       <linearGradient id="wl-tile" x1="0" y1="0" x2="1" y2="1">
@@ -484,13 +486,26 @@
         <stop offset=".55" stop-color="#7c3aed"/>
         <stop offset="1" stop-color="#6d28d9"/>
       </linearGradient>
-      <clipPath id="wl-clip"><rect width="32" height="32" rx="8"/></clipPath>
-      <symbol id="whimslink-mark" viewBox="0 0 32 32">
-        <rect width="32" height="32" rx="8" fill="url(#wl-tile)"/>
-        <g clip-path="url(#wl-clip)"><ellipse cx="16" cy="-6" rx="20" ry="12" fill="#fff" opacity=".14"/></g>
-        <g fill="none" stroke="#fff" stroke-width="2.6">
-          <rect x="5" y="13" width="11.5" height="8.8" rx="4.4" transform="rotate(-55 10.75 17.4)"/>
-          <rect x="15.5" y="9.8" width="10.5" height="8" rx="4" transform="rotate(-14 20.75 13.8)"/>
+      <clipPath id="wl-clip"><rect width="64" height="64" rx="15"/></clipPath>
+      <mask id="wl-bar-gap" maskUnits="userSpaceOnUse" x="0" y="0" width="64" height="64">
+        <rect width="64" height="64" fill="#fff"/>
+        <g fill="#000">
+          <rect x="22.2" y="24.2" width="7.6" height="15.6" rx="3.8"/>
+          <rect x="28.2" y="20.2" width="7.6" height="23.6" rx="3.8"/>
+          <rect x="34.2" y="24.2" width="7.6" height="15.6" rx="3.8"/>
+        </g>
+      </mask>
+      <symbol id="whimslink-mark" viewBox="0 0 64 64">
+        <rect width="64" height="64" rx="15" fill="url(#wl-tile)"/>
+        <g clip-path="url(#wl-clip)"><ellipse cx="32" cy="-12" rx="40" ry="24" fill="#fff" opacity=".14"/></g>
+        <g mask="url(#wl-bar-gap)" fill="none" stroke="#fff" stroke-width="8">
+          <g transform="rotate(-45 22 42)"><rect x="8.5" y="32.5" width="27" height="19" rx="9.5"/></g>
+          <g transform="rotate(-45 42 22)"><rect x="28.5" y="12.5" width="27" height="19" rx="9.5"/></g>
+        </g>
+        <g fill="#fff">
+          <rect x="24" y="26" width="4" height="12" rx="2"/>
+          <rect x="30" y="22" width="4" height="20" rx="2"/>
+          <rect x="36" y="26" width="4" height="12" rx="2"/>
         </g>
       </symbol>
     </defs>
