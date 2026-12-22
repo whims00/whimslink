@@ -150,9 +150,9 @@
     .brand-sep { color: var(--ghost); font-weight: 400; }
     .brand-sub { color: var(--faint); font-weight: 450; }
     .header-right { display: flex; align-items: center; gap: .375rem; min-width: 0; }
-    a.ghost { display: inline-flex; align-items: center; gap: .375rem; height: 2rem; padding: 0 .625rem; border-radius: .375rem; color: var(--faint); font-size: .8125rem; font-weight: 500; letter-spacing: -.01em; text-decoration: none; transition: background-color .15s, color .15s; }
-    a.ghost:hover { color: var(--text); background: var(--raised); }
-    a.ghost .icon { width: .9375rem; height: .9375rem; color: var(--muted); transition: color .15s, transform .2s cubic-bezier(.23,1,.32,1); }
+    a.ghost { display: inline-flex; align-items: center; gap: .375rem; height: 2rem; padding: 0 .625rem; border-radius: .375rem; color: var(--brand-ink); font-size: .8125rem; font-weight: 500; letter-spacing: -.01em; text-decoration: none; transition: background-color .15s, color .15s; }
+    a.ghost:hover { color: var(--text); background: var(--brand-wash); }
+    a.ghost .icon { width: .9375rem; height: .9375rem; color: var(--brand-ink); transition: color .15s, transform .2s cubic-bezier(.23,1,.32,1); }
     a.ghost:hover .icon { color: var(--text); transform: translateX(1px); }
     /* Brand marks (Discord/GitHub) are filled glyphs, not line icons. */
     a.ghost .icon.brand-icon { fill: currentColor; stroke: none; }
@@ -367,8 +367,8 @@
     .auth-dot { width: .4375rem; height: .4375rem; border-radius: .125rem; background: #f59e0b; box-shadow: 0 0 8px rgb(245 158 11 / .55); }
     .auth-desc { margin: 0; color: var(--muted); font-size: .8125rem; letter-spacing: -.01em; }
     .auth-actions { display: flex; align-items: center; gap: .875rem; flex-wrap: wrap; margin-top: .375rem; }
-    .auth-link { color: var(--brand-ink); font-size: .8125rem; font-weight: 500; text-decoration: none; }
-    .auth-link:hover { text-decoration: underline; text-underline-offset: 2px; }
+    .auth-link { color: var(--brand-ink); font-size: .8125rem; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1px; text-decoration-color: color-mix(in srgb, var(--brand-ink) 55%, transparent); }
+    .auth-link:hover { text-decoration-color: currentColor; }
     .auth-code-line { display: inline-flex; align-items: center; gap: .375rem; color: var(--muted); font-size: .8125rem; }
     .auth-code {
       color: #d97706; font: 600 .875rem/1.4 var(--mono); letter-spacing: .04em;
