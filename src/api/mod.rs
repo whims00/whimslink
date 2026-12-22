@@ -86,7 +86,10 @@ async fn auth(
 }
 
 fn is_public_dashboard_route(method: &Method, path: &str) -> bool {
-    *method == Method::GET && matches!(path, "/" | "/dashboard" | "/healthz" | "/metrics")
+    // HEAD on the panel itself is the open tab's cheap version probe
+    // (it reads x-dashboard-rev without downloading the page again).
+    (matches!(*method, Method::GET | Method::HEAD) && matches!(path, "/" | "/dashboard"))
+        || (*method == Method::GET && matches!(path, "/healthz" | "/metrics"))
 }
 
 /// Compares without bailing out at the first wrong byte, so response time does not leak the password.
@@ -107,6 +110,10 @@ mod tests {
         assert!(is_public_dashboard_route(&Method::GET, "/"));
         assert!(is_public_dashboard_route(&Method::GET, "/dashboard"));
         assert!(is_public_dashboard_route(&Method::GET, "/healthz"));
+        assert!(is_public_dashboard_route(&Method::HEAD, "/"));
+        assert!(is_public_dashboard_route(&Method::HEAD, "/dashboard"));
+        assert!(!is_public_dashboard_route(&Method::HEAD, "/v4/stats"));
+        assert!(!is_public_dashboard_route(&Method::HEAD, "/healthz"));
         assert!(is_public_dashboard_route(&Method::GET, "/metrics"));
         assert!(!is_public_dashboard_route(&Method::GET, "/v4/stats"));
         assert!(!is_public_dashboard_route(&Method::POST, "/dashboard"));

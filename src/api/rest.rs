@@ -9,7 +9,10 @@ use crate::{
 };
 use axum::{
     extract::{Path, Query, State},
-    http::{header, StatusCode},
+    http::{
+        header::{self, CACHE_CONTROL, ETAG, IF_NONE_MATCH},
+        HeaderMap, HeaderName, HeaderValue, StatusCode,
+    },
     response::{Html, IntoResponse, Response},
     Json,
 };
@@ -36,8 +39,54 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
-pub async fn dashboard() -> Html<&'static str> {
-    Html(include_str!("../dashboard.html"))
+const DASHBOARD_HTML: &str = include_str!("../dashboard.html");
+/// Placeholder in the embedded panel that is replaced with the panel revision
+/// when the page is served, so a tab can tell which build it is running.
+const DASHBOARD_REV_PLACEHOLDER: &str = "__WHIMSLINK_PANEL_REV__";
+const DASHBOARD_REV_HEADER: &str = "x-dashboard-rev";
+
+/// FNV-1a over the embedded panel: any edit to dashboard.html changes the
+/// revision, so an already-open tab (still running the old page) can be told
+/// it is out of date when the server starts serving a new build.
+const fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut index = 0;
+    while index < bytes.len() {
+        hash ^= bytes[index] as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        index += 1;
+    }
+    hash
+}
+
+fn panel_rev() -> String {
+    format!("{:016x}", fnv1a(DASHBOARD_HTML.as_bytes()))
+}
+
+fn dashboard_html() -> String {
+    DASHBOARD_HTML.replace(DASHBOARD_REV_PLACEHOLDER, &panel_rev())
+}
+
+pub async fn dashboard(headers: HeaderMap) -> Response {
+    let rev = panel_rev();
+    let etag = format!("\"{rev}\"");
+    let mut response_headers = HeaderMap::new();
+    // Quoted hex is always a valid header value.
+    response_headers.insert(ETAG, HeaderValue::from_str(&etag).expect("valid etag"));
+    response_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    response_headers.insert(
+        HeaderName::from_static(DASHBOARD_REV_HEADER),
+        HeaderValue::from_str(&rev).expect("valid rev"),
+    );
+    // Revalidate cheaply: an unchanged panel answers 304 instead of the page.
+    if headers.get(IF_NONE_MATCH).and_then(|value| value.to_str().ok()) == Some(etag.as_str()) {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        response.headers_mut().extend(response_headers);
+        return response;
+    }
+    let mut response = Html(dashboard_html()).into_response();
+    response.headers_mut().extend(response_headers);
+    response
 }
 
 fn cache_json(stats: &CacheStats) -> Value {
@@ -87,6 +136,7 @@ pub async fn stats(State(state): State<Arc<AppState>>) -> Json<Value> {
         .collect();
     let latest_traffic = traffic_entries.last();
     Json(json!({
+        "panelRev": panel_rev(),
         "players": players,
         "playingPlayers": playing_players,
         "uptime": state.started_at.elapsed().as_millis() as u64,
@@ -1107,6 +1157,38 @@ pub async fn get_player(
                 &format!("/v4/sessions/{session_id}/players/{guild_id}"),
             )
         })
+}
+
+#[cfg(test)]
+mod dashboard_tests {
+    use super::*;
+
+    #[test]
+    fn served_dashboard_carries_the_current_panel_rev() {
+        let rev = panel_rev();
+        let html = dashboard_html();
+        assert_eq!(rev.len(), 16);
+        assert!(html.contains(&format!("name=\"panel-rev\" content=\"{rev}\"")));
+        assert!(!html.contains(DASHBOARD_REV_PLACEHOLDER));
+    }
+
+    #[tokio::test]
+    async fn dashboard_revalidates_with_its_etag() {
+        let rev = panel_rev();
+        let response = dashboard(HeaderMap::new()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[ETAG], format!("\"{rev}\""));
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-cache");
+        assert_eq!(response.headers()[DASHBOARD_REV_HEADER], rev.as_str());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            IF_NONE_MATCH,
+            HeaderValue::from_str(&format!("\"{rev}\"")).unwrap(),
+        );
+        let revalidated = dashboard(headers).await;
+        assert_eq!(revalidated.status(), StatusCode::NOT_MODIFIED);
+    }
 }
 
 #[cfg(test)]
