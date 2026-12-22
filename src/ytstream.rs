@@ -22,7 +22,10 @@ use crate::http::ProxyPool;
 use reqwest::{header, Client, StatusCode};
 use serde_json::{json, Value};
 use std::{
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 use tokio::{io::AsyncWriteExt, process::ChildStdin, sync::mpsc};
@@ -297,6 +300,7 @@ pub struct YtAuth {
     tv: OAuthClient,
     android_vr: OAuthClient,
     shared: std::sync::RwLock<YtAuthShared>,
+    login_running: AtomicBool,
 }
 
 impl Default for YtAuth {
@@ -360,6 +364,7 @@ impl YtAuth {
             tv: OAuthClient::new(OAuthKind::Tv),
             android_vr: OAuthClient::new(OAuthKind::AndroidVr),
             shared: std::sync::RwLock::new(shared_from_config(config)),
+            login_running: AtomicBool::new(false),
         }
     }
 
@@ -397,6 +402,53 @@ impl YtAuth {
     pub fn oauth_configured(&self) -> bool {
         let shared = self.shared.read().unwrap_or_else(|e| e.into_inner());
         !shared.tv_tokens.is_empty() || !shared.android_vr_tokens.is_empty()
+    }
+
+    /// Adds a freshly minted refresh token for immediate use. Returns false
+    /// when the value is not a Google refresh token or already present.
+    async fn add_refresh_token(&self, kind: OAuthKind, token: &str) -> bool {
+        let token = token.trim();
+        if !token.starts_with("1//") {
+            return false;
+        }
+        {
+            let mut shared = self.shared.write().unwrap_or_else(|e| e.into_inner());
+            let tokens = match kind {
+                OAuthKind::Tv => &mut shared.tv_tokens,
+                OAuthKind::AndroidVr => &mut shared.android_vr_tokens,
+            };
+            if tokens.iter().any(|existing| existing == token) {
+                return false;
+            }
+            tokens.push(token.to_string());
+        }
+        match kind {
+            OAuthKind::Tv => self.tv.reset().await,
+            OAuthKind::AndroidVr => self.android_vr.reset().await,
+        }
+        true
+    }
+
+    /// When no YouTube OAuth token is configured, starts the device-code
+    /// login in the background and logs the verification link and code. Safe
+    /// to call often: no-op if already signed in or a login is in progress.
+    pub fn ensure_login(self: &Arc<Self>) {
+        if self.oauth_configured() {
+            return;
+        }
+        if self.login_running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let auth = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = auto_login(&auth).await {
+                warn!(
+                    tag = "auth",
+                    "YouTube sign-in did not complete: {error}. A new link and code will be shown when a track is played again."
+                );
+            }
+            auth.login_running.store(false, Ordering::Release);
+        });
     }
 
     pub fn cookies_configured(&self) -> bool {
@@ -488,7 +540,7 @@ fn login_required_hint(failures: &[String]) -> Option<String> {
         || text.contains("not a bot")
     {
         Some(
-            "YouTube is asking for sign-in from this IP. Run `whimslink get-oauth-token android-vr` (or `tv`) with a burner Google account, set cookies/cookie_file, or configure [sources.youtube].proxies. See docs/youtube-auth.md."
+            "YouTube is asking for sign-in from this IP. Check the [auth] link and code in the log, run `whimslink get-oauth-token android-vr` (or `tv`) with a burner Google account, or configure [sources.youtube].proxies."
                 .to_string(),
         )
     } else {
@@ -846,17 +898,14 @@ async fn resolve_with_client(
     visitor: Option<&str>,
     failures: &mut Vec<String>,
 ) -> Result<Resolved, String> {
+    let mut login_required = false;
     for (index, profile) in PROFILES.iter().enumerate().skip(first) {
         let bearer = match profile.oauth {
             None => None,
             Some(kind) => match auth.bearer_for(http, Some(kind)).await {
                 Some(token) => Some(token),
                 None => {
-                    failures.push(format!(
-                        "{}: skipped, no working {} refresh token configured",
-                        profile.name,
-                        kind.label()
-                    ));
+                    failures.push(format!("{}: not signed in", profile.name));
                     continue;
                 }
             },
@@ -930,13 +979,22 @@ async fn resolve_with_client(
                 if bearer.is_some() {
                     auth.invalidate(profile.oauth).await;
                 }
+                let summary = playability_summary(&player);
+                if profile.oauth.is_none()
+                    && !auth.oauth_configured()
+                    && (summary.contains("LOGIN_REQUIRED") || summary.contains("Sign in"))
+                {
+                    login_required = true;
+                }
                 failures.push(format!(
                     "{}: no usable audio stream ({})",
-                    profile.name,
-                    playability_summary(&player)
+                    profile.name, summary
                 ));
             }
         }
+    }
+    if login_required {
+        return Err(AUTH_REQUIRED.to_string());
     }
     let mut message = format!(
         "YouTube refused every client: {}",
@@ -948,6 +1006,9 @@ async fn resolve_with_client(
     }
     Err(message)
 }
+
+const AUTH_REQUIRED: &str =
+    "YouTube requires sign-in: open the link and enter the code shown in the [auth] log line, then play the track again";
 
 fn chunk_size(clean_chunks: u32) -> u64 {
     // NodeLink sizes chunks from a bandwidth estimate. The output here is
@@ -1040,11 +1101,14 @@ pub async fn feed(
     error: Arc<Mutex<String>>,
 ) {
     let mut sink = Sink::Stdin(sink);
-    finish(
-        &video_id,
-        stream(&auth, &video_id, &mut sink, false).await,
-        &error,
-    );
+    let result = stream(&auth, &video_id, &mut sink, false).await;
+    if result
+        .as_ref()
+        .is_err_and(|message| message.contains("requires sign-in"))
+    {
+        auth.ensure_login();
+    }
+    finish(&video_id, result, &error);
     // Dropping the sink is what tells ffmpeg the input is over, so it has to
     // happen after the error is stored.
     if let Sink::Stdin(mut stdin) = sink {
@@ -1067,11 +1131,14 @@ pub async fn feed_opus(
         sent: 0,
         skip_ms: seek_ms as f32,
     };
-    finish(
-        &video_id,
-        stream(&auth, &video_id, &mut sink, true).await,
-        &error,
-    );
+    let result = stream(&auth, &video_id, &mut sink, true).await;
+    if result
+        .as_ref()
+        .is_err_and(|message| message.contains("requires sign-in"))
+    {
+        auth.ensure_login();
+    }
+    finish(&video_id, result, &error);
 }
 
 fn finish(video_id: &str, result: Result<(), String>, error: &Arc<Mutex<String>>) {
@@ -1104,12 +1171,15 @@ fn classify_poll(body: &Value) -> Poll {
     }
 }
 
-/// Mints a new OAuth refresh token via Google's device-code flow
-/// (`whimslink get-oauth-token tv|android-vr`). Prints the verification URL
-/// and code for the operator, then polls until they approve on their device.
-/// The token is only ever printed to stdout; nothing is written to disk.
-pub async fn acquire_oauth_refresh_token(kind: OAuthKind) -> Result<String, String> {
-    let http = http_client()?;
+struct DeviceFlow {
+    device_code: String,
+    user_code: String,
+    verification_url: String,
+    interval: u64,
+    expires_in: u64,
+}
+
+async fn begin_device_flow(http: &Client, kind: OAuthKind) -> Result<DeviceFlow, String> {
     let mut device_body = vec![("client_id", kind.client_id()), ("scope", kind.scopes())];
     // The VR client asks Google to bind the grant to a Quest-like device.
     let device_id;
@@ -1118,7 +1188,7 @@ pub async fn acquire_oauth_refresh_token(kind: OAuthKind) -> Result<String, Stri
         device_body.push(("device_id", &device_id));
         device_body.push(("device_model", "QUEST3"));
     }
-    let device = post_form(&http, DEVICE_CODE_URL, &form_body(&device_body))
+    let device = post_form(http, DEVICE_CODE_URL, &form_body(&device_body))
         .await
         .ok_or("could not obtain a device code from Google")?;
     let device_code = device
@@ -1129,12 +1199,14 @@ pub async fn acquire_oauth_refresh_token(kind: OAuthKind) -> Result<String, Stri
     let user_code = device
         .get("user_code")
         .and_then(Value::as_str)
-        .ok_or("device code response had no user_code")?;
+        .ok_or("device code response had no user_code")?
+        .to_string();
     let verification_url = device
         .get("verification_url")
         .and_then(Value::as_str)
-        .unwrap_or("https://www.youtube.com/activate");
-    let mut interval = device
+        .unwrap_or("https://www.youtube.com/activate")
+        .to_string();
+    let interval = device
         .get("interval")
         .and_then(Value::as_u64)
         .unwrap_or(5)
@@ -1143,17 +1215,22 @@ pub async fn acquire_oauth_refresh_token(kind: OAuthKind) -> Result<String, Stri
         .get("expires_in")
         .and_then(Value::as_u64)
         .unwrap_or(1800);
+    Ok(DeviceFlow {
+        device_code,
+        user_code,
+        verification_url,
+        interval,
+        expires_in,
+    })
+}
 
-    println!("==================================================================");
-    println!("ALERT: DO NOT USE YOUR MAIN GOOGLE ACCOUNT!");
-    println!("Authorize with a secondary/burner account only - YouTube can ban");
-    println!("accounts used for automated playback.");
-    println!("To authorize, visit: {verification_url}");
-    println!("And enter the code: {user_code}");
-    println!("Waiting for approval (up to {expires_in}s)...");
-    println!("==================================================================");
-
-    let deadline = Instant::now() + Duration::from_secs(expires_in);
+async fn wait_for_device_token(
+    http: &Client,
+    kind: OAuthKind,
+    flow: &DeviceFlow,
+) -> Result<String, String> {
+    let deadline = Instant::now() + Duration::from_secs(flow.expires_in);
+    let mut interval = flow.interval.max(1);
     loop {
         tokio::time::sleep(Duration::from_secs(interval)).await;
         if Instant::now() >= deadline {
@@ -1161,7 +1238,7 @@ pub async fn acquire_oauth_refresh_token(kind: OAuthKind) -> Result<String, Stri
         }
         let body = form_body(&[
             ("grant_type", "http://oauth.net/grant_type/device/1.0"),
-            ("code", &device_code),
+            ("code", &flow.device_code),
             ("client_id", kind.client_id()),
             ("client_secret", kind.client_secret()),
         ]);
@@ -1183,6 +1260,64 @@ pub async fn acquire_oauth_refresh_token(kind: OAuthKind) -> Result<String, Stri
             Poll::Failed(reason) => return Err(format!("device authorization failed: {reason}")),
         }
     }
+}
+
+/// Background login used when the server starts (or playback fails) without
+/// YouTube OAuth configured: logs the verification link and code right in the
+/// server console, waits for approval, then saves the token into config.toml
+/// and starts using it immediately.
+async fn auto_login(auth: &Arc<YtAuth>) -> Result<(), String> {
+    let http = http_client()?;
+    let kind = OAuthKind::AndroidVr;
+    let flow = begin_device_flow(&http, kind).await?;
+    warn!(
+        tag = "auth",
+        "YouTube sign-in required. Open {} and enter code {} (use a burner Google account, never your main one).",
+        flow.verification_url, flow.user_code
+    );
+    warn!(
+        tag = "auth",
+        "Waiting for approval (up to {} min); playback works as soon as it is approved.",
+        flow.expires_in.div_ceil(60)
+    );
+    let token = wait_for_device_token(&http, kind, &flow).await?;
+    if !auth.add_refresh_token(OAuthKind::AndroidVr, &token).await {
+        return Err("Google returned an invalid refresh token".to_string());
+    }
+    match crate::config::write_refresh_token(
+        std::path::Path::new(crate::config::CONFIG_PATH),
+        "android_vr_refresh_tokens",
+        &token,
+    ) {
+        Ok(()) => info!(
+            tag = "auth",
+            ok = true,
+            "YouTube sign-in complete. Token saved to config.toml; play the track again."
+        ),
+        Err(error) => warn!(
+            tag = "auth",
+            "YouTube sign-in complete, but saving the token to config.toml failed ({error}); it works until restart."
+        ),
+    }
+    Ok(())
+}
+
+/// Mints a new OAuth refresh token via Google's device-code flow
+/// (`whimslink get-oauth-token tv|android-vr`). Prints the verification URL
+/// and code for the operator, then polls until they approve on their device.
+/// The token is only ever printed to stdout; nothing is written to disk.
+pub async fn acquire_oauth_refresh_token(kind: OAuthKind) -> Result<String, String> {
+    let http = http_client()?;
+    let flow = begin_device_flow(&http, kind).await?;
+    println!("==================================================================");
+    println!("ALERT: DO NOT USE YOUR MAIN GOOGLE ACCOUNT!");
+    println!("Authorize with a secondary/burner account only - YouTube can ban");
+    println!("accounts used for automated playback.");
+    println!("To authorize, visit: {}", flow.verification_url);
+    println!("And enter the code: {}", flow.user_code);
+    println!("Waiting for approval (up to {}s)...", flow.expires_in);
+    println!("==================================================================");
+    wait_for_device_token(&http, kind, &flow).await
 }
 
 pub async fn video_details(auth: &YtAuth, video_id: &str) -> Result<Value, String> {
@@ -1845,6 +1980,24 @@ mod tests {
         let bare = YtAuth::default();
         assert!(!bare.is_configured());
         assert_eq!(bare.describe(), None);
+    }
+
+    #[tokio::test]
+    async fn adding_a_refresh_token_enables_auth_and_rejects_junk() {
+        let auth = YtAuth::default();
+        assert!(!auth.is_configured());
+        assert!(!auth.add_refresh_token(OAuthKind::AndroidVr, "not-a-token").await);
+        assert!(!auth.is_configured());
+        assert!(auth.add_refresh_token(OAuthKind::AndroidVr, "1//fresh").await);
+        assert!(!auth.add_refresh_token(OAuthKind::AndroidVr, "1//fresh").await);
+        assert!(auth.is_configured());
+        assert!(auth.oauth_configured());
+        let described = auth.describe().expect("described");
+        assert!(
+            described.contains("AndroidVR OAuth (1 token(s))"),
+            "{described}"
+        );
+        assert!(!described.contains("fresh"), "{described}");
     }
 
     #[tokio::test]

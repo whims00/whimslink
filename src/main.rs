@@ -516,6 +516,12 @@ async fn main() {
         boot.elapsed().as_millis()
     );
 
+    // No YouTube sign-in configured: log a verification link and code right
+    // away (device-code flow) instead of making the operator run a CLI tool.
+    if state.config.sources.youtube.enabled && !state.youtube.auth().is_configured() {
+        state.youtube.auth().ensure_login();
+    }
+
     if let Err(e) = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),

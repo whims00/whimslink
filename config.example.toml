@@ -27,13 +27,14 @@ enabled = true
 # clients only, which works fine on residential IPs.
 #
 # OAuth refresh tokens ("1//...") for the authenticated TV / AndroidVR
-# clients, tried after the anonymous ones. Mint one with YOUR OWN burner
-# Google account (never your main account - YouTube can ban accounts used
-# for automated playback, and a token grants full account access):
-#   whimslink get-oauth-token android-vr
-#   whimslink get-oauth-token tv
-# then paste the printed token below. TV and Android VR tokens are not
-# interchangeable. Multiple tokens rotate if one stops working.
+# clients, tried after the anonymous ones. If none are set, WhimsLink logs a
+# "YouTube sign-in required" link and code on startup: open the link, enter
+# the code with a burner Google account (never your main account - YouTube
+# can ban accounts used for automated playback, and a token grants full
+# account access), and the token is saved here automatically. To mint one
+# manually instead: whimslink get-oauth-token android-vr  (or tv).
+# TV and Android VR tokens are not interchangeable. Multiple tokens rotate
+# if one stops working.
 # Env overrides: WHIMSLINK_YOUTUBE_TV_REFRESH_TOKEN(S) and
 # WHIMSLINK_YOUTUBE_ANDROID_VR_REFRESH_TOKEN(S) (comma-separated).
 tv_refresh_tokens = []
@@ -146,6 +147,8 @@ flush_interval_seconds = 60
 disk_preset = ""
 
 [logging]
+# Standard log filter: error, warn, info (default), debug, trace - or module
+# directives such as "info,whimslink::ytstream=debug". Env override: WHIMSLINK_LOG.
 level = "info"
 # "text" for the normal coloured console lines, or "json" for structured
 # one-object-per-line logs (JSON Lines). Also supports json = true.
