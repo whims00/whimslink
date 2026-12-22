@@ -66,7 +66,7 @@ const BAD_FILE = path.join(BIN_DIR, "bad-version.txt");
 // Presence of NO_COLOR disables colour even when its value is empty, matching
 // no-color.org and the Rust logger's `var_os("NO_COLOR").is_none()` check.
 const USE_COLOR = Boolean(process.stdout.isTTY) && process.env.NO_COLOR === undefined;
-const TAG_COLORS = { update: 34, launcher: 36 }; // ANSI codes, as in logger.rs
+const TAG_COLORS = { update: 94, launcher: 36 }; // ANSI codes, as in logger.rs
 function timestamp() {
   const d = new Date();
   const p = (n) => String(n).padStart(2, "0");
@@ -91,6 +91,9 @@ function tagLog(tag) {
 }
 const launcherLog = tagLog("launcher");
 const updateLog = tagLog("update");
+function updateRule() {
+  updateLog.info("──────────────────────────────────────────────");
+}
 const currentVersion = () => read(VERSION_FILE) || "none installed";
 function formatSize(bytes) {
   if (bytes === null || bytes === undefined) return "unknown size";
@@ -346,6 +349,7 @@ async function checkForUpdate(initial) {
       );
       return;
     }
+    updateRule();
     updateLog.info(
       `New version found: ${current ? `${current} -> ` : ""}${title}${published}.`
     );
@@ -365,6 +369,7 @@ async function checkForUpdate(initial) {
     updateLog.ok(
       initial ? `Installed ${title}.` : `Update installed: ${title} — restarting whimslink...`
     );
+    updateRule();
     if (!initial) {
       updating = false;
       start();

@@ -49,8 +49,9 @@ pub fn panel_notes(config: &Config) -> Vec<String> {
         let cwd = std::env::current_dir()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|_| ".".into());
+        notes.push(format!("Panel environment detected ({kind})."));
         notes.push(format!(
-            "Panel environment detected ({kind}). Config path: {}/{}, managed tools: {}/tools, cache: {}.",
+            "Config path: {}/{}, managed tools: {}/tools, cache: {}.",
             cwd,
             config::CONFIG_PATH,
             cwd,
@@ -58,8 +59,12 @@ pub fn panel_notes(config: &Config) -> Vec<String> {
         ));
     }
     if config.server.public_url.trim().is_empty() && config.server.public_host.trim().is_empty() {
+        notes.push("Public links use the auto-detected public IP when available.".into());
         notes.push(
-            "Public links use the auto-detected public IP when available. On NAT/panels set WHIMSLINK_PUBLIC_HOST or WHIMSLINK_PUBLIC_URL (plus WHIMSLINK_PUBLIC_PORT if the allocation differs from server.port)."
+            "On NAT/panel hosts, set WHIMSLINK_PUBLIC_HOST or WHIMSLINK_PUBLIC_URL.".into(),
+        );
+        notes.push(
+            "If the external allocation differs from server.port, also set WHIMSLINK_PUBLIC_PORT."
                 .into(),
         );
     }
@@ -67,8 +72,11 @@ pub fn panel_notes(config: &Config) -> Vec<String> {
         && config.server.public_url.trim().starts_with("https://")
     {
         notes.push(format!(
-            "server.public_url is https://{}; this node itself serves plain HTTP. Terminate TLS in your reverse proxy/tunnel and forward WebSocket upgrades to {}:{}.",
-            config.server.public_url.trim(),
+            "server.public_url is https://{}; this node itself serves plain HTTP.",
+            config.server.public_url.trim()
+        ));
+        notes.push(format!(
+            "Terminate TLS in your reverse proxy/tunnel and forward WebSocket upgrades to {}:{}.",
             config.server.host,
             config.server.port
         ));
@@ -79,9 +87,12 @@ pub fn panel_notes(config: &Config) -> Vec<String> {
             && std::env::var("WHIMSLINK_PORT").ok().as_deref() != Some(port.trim())
         {
             notes.push(format!(
-                "PORT={} is set but the node listens on {}. Set WHIMSLINK_PORT={} (the index.js launcher does this) or change server.port; WebSocket and HTTP must both use the open allocation.",
+                "PORT={} is set but the node listens on {}.",
                 port.trim(),
-                config.server.port,
+                config.server.port
+            ));
+            notes.push(format!(
+                "Set WHIMSLINK_PORT={} (the index.js launcher does this) or change server.port; WebSocket and HTTP must both use the open allocation.",
                 port.trim()
             ));
         }

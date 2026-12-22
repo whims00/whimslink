@@ -35,7 +35,6 @@ enum Color {
 const RED: Color = Color::Ansi(31);
 const GREEN: Color = Color::Ansi(32);
 const YELLOW: Color = Color::Ansi(33);
-const BLUE: Color = Color::Ansi(34);
 const MAGENTA: Color = Color::Ansi(35);
 const WHITE: Color = Color::Ansi(37);
 const GRAY: Color = Color::Ansi(90);
@@ -66,9 +65,10 @@ fn system_color(name: &str) -> Option<Color> {
         "youtube" => RED_BRIGHT,
         "spotify" => GREEN_BRIGHT,
         "lyrics" => MAGENTA_BRIGHT,
-        "update" => BLUE,
+        "panel" => CYAN_BRIGHT,
+        "update" => BLUE_BRIGHT,
         // The JS launcher (index.js) logs with this tag; keep its ANSI
-        // colour (36, cyan) and the "update" blue (34) in sync there.
+        // colour (36, cyan) and the "update" bright blue (94) in sync there.
         "launcher" => Color::Ansi(36),
         "process" => RED_BRIGHT,
         "ping" => GREEN,
@@ -250,13 +250,23 @@ where
                     .find(|(field, _)| field == name)
                     .map(|(_, value)| value.trim_matches('"'))
             };
-            if let (Some(url), Some(code)) = (field("url"), field("code")) {
-                write!(
-                    w,
-                    " Open {} and enter code {}. Use a burner Google account, never your main one.",
-                    self.paint(&format!("1;4;{}", self.fg(CYAN_BRIGHT)), url),
-                    self.paint(&format!("1;{}", self.fg(YELLOW_BRIGHT)), code),
-                )?;
+            let url = field("url");
+            let code = field("code");
+            if url.is_some() || code.is_some() {
+                if let Some(url) = url {
+                    write!(
+                        w,
+                        " {}",
+                        self.paint(&format!("1;4;{}", self.fg(CYAN_BRIGHT)), url)
+                    )?;
+                }
+                if let Some(code) = code {
+                    write!(
+                        w,
+                        " {}",
+                        self.paint(&format!("1;{}", self.fg(YELLOW_BRIGHT)), code)
+                    )?;
+                }
                 return writeln!(w);
             }
         }
@@ -732,18 +742,25 @@ mod tests {
             .with_writer(BufferWriter(bytes.clone()))
             .finish();
         tracing::subscriber::with_default(subscriber, || {
-            tracing::warn!(
+            tracing::warn!(tag = "auth", "YouTube sign-in required (one-time setup).");
+            tracing::info!(
                 tag = "auth",
                 url = "https://www.google.com/device",
-                code = "RPC-ZLZ-CVM",
-                "YouTube sign-in required (one-time setup)."
+                "Open this link:"
             );
+            tracing::info!(tag = "auth", code = "RPC-ZLZ-CVM", "Enter this code:");
         });
         let output = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
-        assert!(output.contains("\x1b[1;4;96mhttps://www.google.com/device\x1b[0m"), "{output:?}");
-        assert!(output.contains("\x1b[1;93mRPC-ZLZ-CVM\x1b[0m"), "{output:?}");
+        assert!(output.contains("Open this link: \x1b[1;4;96mhttps://www.google.com/device\x1b[0m"), "{output:?}");
+        assert!(output.contains("Enter this code: \x1b[1;93mRPC-ZLZ-CVM\x1b[0m"), "{output:?}");
         assert!(!output.contains("url="), "{output:?}");
         assert!(!output.contains("code="), "{output:?}");
+    }
+
+    #[test]
+    fn panel_and_update_tags_have_colours() {
+        assert!(matches!(system_color("panel"), Some(_)));
+        assert!(matches!(system_color("update"), Some(_)));
     }
 
     #[test]
