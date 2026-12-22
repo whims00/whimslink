@@ -521,15 +521,6 @@ pub fn early_error(tag: &str, msg: &str) {
     eprintln!("[{}] [{tag}] ✖ {msg}", Local::now().format("%H:%M:%S"));
 }
 
-pub fn generated_password_notice(password: &str, config_path: &str) {
-    let time = Local::now().format("%H:%M:%S");
-    eprintln!(
-        "[{time}] [config] ! No server password was configured; generated one and saved it in {config_path}."
-    );
-    eprintln!("[{time}] [config] ! Generated password: {password}");
-    eprintln!("[{time}] [config] ! Use it when connecting.");
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

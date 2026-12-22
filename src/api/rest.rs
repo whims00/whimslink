@@ -59,6 +59,33 @@ pub async fn stats(State(state): State<Arc<AppState>>) -> Json<Value> {
     let tracks = state.youtube.cache_stats();
     let misses = state.youtube.miss_stats();
     let (resolved, failed, slots) = state.youtube.resolution_stats();
+    let network_entries = state.network.snapshot();
+    let network_history: Vec<Value> = network_entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "timestamp": entry.timestamp_ms,
+                "downloadMbps": entry.download_mbps,
+                "uploadMbps": entry.upload_mbps,
+                "latencyMs": entry.latency_ms,
+                "rating": entry.rating,
+                "error": entry.error
+            })
+        })
+        .collect();
+    let latest_network = network_entries.last();
+    let traffic_entries = state.network_traffic.snapshot();
+    let traffic_history: Vec<Value> = traffic_entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "timestamp": entry.timestamp_ms,
+                "downloadMbps": entry.download_mbps,
+                "uploadMbps": entry.upload_mbps
+            })
+        })
+        .collect();
+    let latest_traffic = traffic_entries.last();
     Json(json!({
         "players": players,
         "playingPlayers": playing_players,
@@ -75,6 +102,7 @@ pub async fn stats(State(state): State<Arc<AppState>>) -> Json<Value> {
             "processVirtual": resources.process_virtual_memory
         },
         "cpu": {
+            "sampledAt": resources.sampled_at_ms,
             "cores": resources.cpu_cores,
             "systemLoad": resources.system_cpu_usage as f64 / 100.0,
             "lavalinkLoad": if resources.cpu_cores == 0 { 0.0 } else {
@@ -96,6 +124,19 @@ pub async fn stats(State(state): State<Arc<AppState>>) -> Json<Value> {
             "failed": failed,
             "freeSlots": slots,
             "breakerOpen": state.youtube.breaker_open()
+        },
+        "network": {
+            "downloadMbps": latest_network.and_then(|entry| entry.download_mbps),
+            "uploadMbps": latest_network.and_then(|entry| entry.upload_mbps),
+            "latencyMs": latest_network.and_then(|entry| entry.latency_ms),
+            "rating": latest_network.map(|entry| entry.rating).unwrap_or("pending"),
+            "error": latest_network.and_then(|entry| entry.error.as_deref()),
+            "history": network_history
+        },
+        "traffic": {
+            "downloadMbps": latest_traffic.map(|entry| entry.download_mbps),
+            "uploadMbps": latest_traffic.map(|entry| entry.upload_mbps),
+            "history": traffic_history
         }
     }))
 }

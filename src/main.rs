@@ -33,6 +33,8 @@ pub struct AppState {
     pub lyrics: lyrics::Lyrics,
     pub sessions: sessions::Sessions,
     pub metrics: Arc<metrics::SystemMetrics>,
+    pub network: Arc<network::NetworkMetrics>,
+    pub network_traffic: Arc<network::NetworkTrafficMetrics>,
     pub started_at: Instant,
 }
 
@@ -54,6 +56,8 @@ pub(crate) fn test_state() -> Arc<AppState> {
         lyrics: lyrics::Lyrics::new(&config.lyrics.providers),
         sessions: sessions::Sessions::default(),
         metrics: metrics::SystemMetrics::new().expect("metrics"),
+        network: network::NetworkMetrics::new(),
+        network_traffic: network::NetworkTrafficMetrics::new(),
         started_at: std::time::Instant::now(),
         config,
     });
@@ -219,6 +223,11 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let metrics_sampler = tokio::spawn(metrics::monitor(metrics.clone()));
+    let network_metrics = network::NetworkMetrics::new();
+    tokio::spawn(network::monitor_speed_with_metrics(network_metrics.clone()));
+    let network_traffic_metrics = network::NetworkTrafficMetrics::new();
+    tokio::spawn(network::monitor_traffic(network_traffic_metrics.clone()));
     let spotify = match sources::spotify::SpotifySource::new(
         &config.sources.spotify,
         &config.resolve,
@@ -255,6 +264,8 @@ async fn main() {
         sources: extra_sources,
         sessions: sessions::Sessions::default(),
         metrics,
+        network: network_metrics,
+        network_traffic: network_traffic_metrics,
         started_at: Instant::now(),
     });
 
@@ -344,8 +355,10 @@ async fn main() {
         error!(tag = "http", "Server error: {e}.");
     }
     maintenance.abort();
+    metrics_sampler.abort();
     state.youtube.flush_cache();
     info!(tag = "boot", ok = true, "Stopped.");
+    logger::flush();
 }
 
 /// Resolves on Ctrl+C or SIGTERM (the launcher sends SIGTERM when it updates us).

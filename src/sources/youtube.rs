@@ -403,7 +403,7 @@ impl YoutubeSource {
         // `probing == true`, reports Open, and bails without recording an
         // outcome - the breaker then never recovers. Every exit path after
         // taking the permit records exactly one outcome.
-        let mut slot = Some(
+        let mut _slot = Some(
             self.searches
                 .clone()
                 .acquire_owned()
@@ -419,7 +419,7 @@ impl YoutubeSource {
         for attempt in 0..self.attempts {
             if attempt > 0 {
                 tokio::time::sleep(backoff(attempt - 1, 150, MAX_RETRY_DELAY_MS)).await;
-                slot = Some(
+                _slot = Some(
                     self.searches
                         .clone()
                         .acquire_owned()
@@ -438,7 +438,7 @@ impl YoutubeSource {
                 Err(error) => {
                     last_error = format!("could not reach YouTube search: {error}");
                     made_attempt = true;
-                    slot = None;
+                    drop(_slot.take());
                     continue;
                 }
             };
@@ -455,7 +455,7 @@ impl YoutubeSource {
                 drop(response);
                 last_error = format!("YouTube search returned HTTP {status}.");
                 made_attempt = true;
-                slot = None;
+                drop(_slot.take());
                 tokio::time::sleep(Duration::from_millis(retry_after)).await;
                 continue;
             }
@@ -469,7 +469,7 @@ impl YoutubeSource {
                 Err(error) => {
                     last_error = format!("YouTube search returned invalid JSON: {error}");
                     made_attempt = true;
-                    slot = None;
+                    drop(_slot.take());
                     continue;
                 }
             };
