@@ -128,7 +128,7 @@
     *, *::before, *::after { box-sizing: border-box; }
     html, body { width: 100%; margin: 0; }
     /* Everything sizes in rem so the root font-size above scales the UI.
-       The page scrolls when the window is too small — nothing is clipped. */
+       The page scrolls when the window is too small; nothing is clipped. */
     body { display: flex; flex-direction: column; min-height: 100dvh; background: var(--shell); }
     ::selection { background: rgb(124 58 237 / .35); color: var(--text); }
     svg.icon { width: 1rem; height: 1rem; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
@@ -522,7 +522,7 @@
     <div class="stale-clip">
       <div class="stale-bar">
         <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 15.5 12 4a1.8 1.8 0 0 0-3 0L3.5 15.5a2 2 0 0 0 1.7 3h13.6a2 2 0 0 0 1.7-3zM12 10v4M12 17.2v.3"/></svg>
-        <span class="stale-text"><strong>Panel not up to date.</strong> This tab is running an older dashboard than the server — reload to get the latest version.</span>
+        <span class="stale-text"><strong>Panel not up to date.</strong> This tab is running an older dashboard than the server. Reload to get the latest version.</span>
         <button class="stale-reload" id="panel-reload" type="button">Reload</button>
         <button class="ghost" id="panel-stale-dismiss" type="button" aria-label="Dismiss" title="Dismiss">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
@@ -588,7 +588,7 @@
           <p class="auth-desc">Music can't play until you approve this one-time sign-in. Use a burner Google account, never your main one.</p>
           <div class="auth-actions">
             <a id="yt-auth-link" class="auth-link" href="https://www.google.com/device" target="_blank" rel="noopener noreferrer">Open google.com/device</a>
-            <span class="auth-code-line">Code: <span id="yt-auth-code" class="auth-code" role="button" tabindex="0" title="Click to copy code">—</span></span>
+            <span class="auth-code-line">Code: <span id="yt-auth-code" class="auth-code" role="button" tabindex="0" title="Click to copy code">-</span></span>
           </div>
           <p class="auth-expiry" id="yt-auth-expiry"></p>
         </div>
@@ -605,7 +605,7 @@
         </article>
         <article class="sheet chart" style="--series:var(--series-2)">
           <div class="chart-head">
-            <div><h2 class="chart-title">Memory</h2><div class="chart-current" id="memory-current">—</div></div>
+            <div><h2 class="chart-title">Memory</h2><div class="chart-current" id="memory-current">-</div></div>
             <div class="chart-meta"><div class="chart-note sample-note">every 250 ms</div></div>
           </div>
           <canvas id="memory-chart" role="img" aria-label="Resident memory over time"></canvas>
@@ -621,7 +621,7 @@
         </article>
         <article class="sheet chart" style="--series:var(--series-5)">
           <div class="chart-head">
-            <div><h2 class="chart-title">Network</h2><div class="chart-current" id="network-current">—</div></div>
+            <div><h2 class="chart-title">Network</h2><div class="chart-current" id="network-current">-</div></div>
             <div class="chart-meta"><div class="chart-note" id="network-status">Sampling…</div></div>
           </div>
           <canvas id="network-chart" role="img" aria-label="Network traffic over time"></canvas>
@@ -630,12 +630,12 @@
       </div>
 
       <div class="sheet foot">
-        <div class="foot-item"><div class="label">Uptime</div><strong class="foot-value" id="uptime">—</strong></div>
-        <div class="foot-item"><div class="label">Players</div><strong class="foot-value mono" id="players">—</strong></div>
-        <div class="foot-item"><div class="label">Playing</div><strong class="foot-value mono" id="playing">—</strong></div>
-        <div class="foot-item"><div class="label">Resolve mode</div><strong class="foot-value" id="resolve-mode" title="">—</strong></div>
-        <div class="foot-item"><div class="label">Tracks resolved</div><strong class="foot-value mono" id="resolved">—</strong></div>
-        <div class="foot-item"><div class="label">Resolutions failed</div><strong class="foot-value mono" id="failed">—</strong></div>
+        <div class="foot-item"><div class="label">Uptime</div><strong class="foot-value" id="uptime">-</strong></div>
+        <div class="foot-item"><div class="label">Players</div><strong class="foot-value mono" id="players">-</strong></div>
+        <div class="foot-item"><div class="label">Playing</div><strong class="foot-value mono" id="playing">-</strong></div>
+        <div class="foot-item"><div class="label">Resolve mode</div><strong class="foot-value" id="resolve-mode" title="">-</strong></div>
+        <div class="foot-item"><div class="label">Tracks resolved</div><strong class="foot-value mono" id="resolved">-</strong></div>
+        <div class="foot-item"><div class="label">Resolutions failed</div><strong class="foot-value mono" id="failed">-</strong></div>
       </div>
     </section>
   </main>
@@ -704,7 +704,7 @@
       const code = ytAuthCode.dataset.code;
       if (!code) return;
       const copied = await copyToClipboard(code);
-      showToast(copied ? "Copied code!" : "Could not copy — select it manually");
+      showToast(copied ? "Copied code!" : "Could not copy. Select it manually");
     }
     ytAuthCode.addEventListener("click", copyAuthCode);
     ytAuthCode.addEventListener("keydown", event => {
@@ -809,7 +809,7 @@
     }
 
     function formatBytes(bytes) {
-      if (!Number.isFinite(bytes)) return "—";
+      if (!Number.isFinite(bytes)) return "-";
       const units = ["B", "KB", "MB", "GB", "TB"];
       let value = bytes, unit = 0;
       while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++; }
@@ -1097,7 +1097,7 @@
         els.cpuCurrent.textContent = `${cpu.toFixed(2)}%`;
         els.memoryCurrent.textContent = formatBytes(ram);
         els.playersCurrent.innerHTML = `${playing}<span class="secondary"> / ${players} active</span>`;
-        const mode = stats.resolve?.mode ?? "—";
+        const mode = stats.resolve?.mode ?? "-";
         els.resolveMode.textContent = mode;
         els.resolveMode.title = stats.resolve?.freeSlots != null
           ? `${mode} · ${stats.resolve.freeSlots} free slots`
@@ -1111,11 +1111,11 @@
           const authUrl = ytPrompt.url || "https://www.google.com/device";
           ytAuthLink.href = authUrl;
           ytAuthLink.textContent = `Open ${authUrl.replace(/^https?:\/\//, "")}`;
-          ytAuthCode.textContent = ytPrompt.code || "—";
+          ytAuthCode.textContent = ytPrompt.code || "-";
           ytAuthCode.dataset.code = ytPrompt.code || "";
           const expires = Number(ytPrompt.expiresInSeconds);
           ytAuthExpiry.textContent = Number.isFinite(expires)
-            ? `Waiting for approval — code expires in ${Math.max(1, Math.ceil(expires / 60))} min.`
+            ? `Waiting for approval, code expires in ${Math.max(1, Math.ceil(expires / 60))} min.`
             : "Waiting for approval...";
           lastYtPrompt = ytPrompt.code || "pending";
         } else {
@@ -1123,7 +1123,7 @@
           if (lastYtPrompt) {
             showToast(ytAuth.oauthConfigured || ytAuth.configured
               ? "YouTube sign-in complete!"
-              : "Sign-in code expired — play a track for a new one");
+              : "Sign-in code expired. Play a track for a new one");
             lastYtPrompt = null;
           }
         }
@@ -1131,8 +1131,8 @@
         const traffic = stats.traffic || {};
         const download = Number.isFinite(traffic.downloadMbps) ? traffic.downloadMbps : null;
         const upload = Number.isFinite(traffic.uploadMbps) ? traffic.uploadMbps : null;
-        const downloadText = download === null ? "—" : `${download.toFixed(1)} Mbps`;
-        const uploadText = upload === null ? "—" : `${upload.toFixed(1)} Mbps`;
+        const downloadText = download === null ? "-" : `${download.toFixed(1)} Mbps`;
+        const uploadText = upload === null ? "-" : `${upload.toFixed(1)} Mbps`;
         els.networkCurrent.innerHTML =
           `<span class="muted">↓</span> ${downloadText} <span class="muted">·</span> <span class="muted">↑</span> ${uploadText}`;
         const networkHistory = Array.isArray(traffic.history) ? traffic.history : [];
