@@ -140,6 +140,7 @@
       height: 3.5rem; padding: 0 clamp(1rem, 3vw, 2.5rem);
       border-bottom: 1px solid var(--line);
       background: var(--shell);
+      transition: background-color .22s ease, border-color .22s ease;
     }
     .brand { display: flex; align-items: center; gap: .625rem; min-width: 0; }
     .brand-mark {
@@ -150,9 +151,9 @@
     .brand-sep { color: var(--ghost); font-weight: 400; }
     .brand-sub { color: var(--faint); font-weight: 450; }
     .header-right { display: flex; align-items: center; gap: .375rem; min-width: 0; }
-    a.ghost { display: inline-flex; align-items: center; gap: .375rem; height: 2rem; padding: 0 .625rem; border-radius: .375rem; color: var(--brand-ink); font-size: .8125rem; font-weight: 500; letter-spacing: -.01em; text-decoration: none; transition: background-color .15s, color .15s; }
-    a.ghost:hover { color: var(--text); background: var(--brand-wash); }
-    a.ghost .icon { width: .9375rem; height: .9375rem; color: var(--brand-ink); transition: color .15s, transform .2s cubic-bezier(.23,1,.32,1); }
+    a.ghost { display: inline-flex; align-items: center; gap: .375rem; height: 2rem; padding: 0 .625rem; border-radius: .375rem; color: var(--faint); font-size: .8125rem; font-weight: 500; letter-spacing: -.01em; text-decoration: none; transition: background-color .15s, color .15s; }
+    a.ghost:hover { color: var(--text); background: var(--raised); }
+    a.ghost .icon { width: .9375rem; height: .9375rem; color: var(--muted); transition: color .15s, transform .2s cubic-bezier(.23,1,.32,1); }
     a.ghost:hover .icon { color: var(--text); transform: translateX(1px); }
     /* Brand marks (Discord/GitHub) are filled glyphs, not line icons. */
     a.ghost .icon.brand-icon { fill: currentColor; stroke: none; }
@@ -285,13 +286,22 @@
     button.accent:focus-visible { outline: 2px solid #7c3aed; outline-offset: 3px; }
     button:disabled, button:disabled:hover, button:disabled:active { opacity: .5; cursor: default; }
     button.wide { width: 100%; margin-top: 1rem; }
-    .segmented { display: inline-flex; align-items: center; padding: .125rem; gap: 1px; border-radius: .4375rem; background: var(--inset); box-shadow: 0 0 0 .75px var(--line); }
+    .segmented { position: relative; display: inline-flex; align-items: center; padding: .125rem; gap: 1px; border-radius: .4375rem; background: var(--inset); box-shadow: 0 0 0 .75px var(--line); transition: background-color .22s ease, box-shadow .22s ease; }
+    .segmented-thumb {
+      position: absolute; left: 0; top: 0; width: 0; height: 0; border-radius: .3125rem;
+      background: var(--btn-bg); box-shadow: var(--btn-shadow); pointer-events: none;
+    }
+    .segmented.ready .segmented-thumb {
+      transition: transform .28s cubic-bezier(.23,1,.32,1), width .28s cubic-bezier(.23,1,.32,1), height .28s cubic-bezier(.23,1,.32,1), background-color .22s ease, box-shadow .22s ease;
+    }
     .segmented button {
+      position: relative; z-index: 1;
       height: 1.625rem; min-width: 1.625rem; padding: 0 .375rem; border-radius: .3125rem; font-size: .9375rem; line-height: 1;
       color: var(--muted); background: transparent; box-shadow: none;
+      transition: color .18s cubic-bezier(.23,1,.32,1), background-color .18s cubic-bezier(.23,1,.32,1);
     }
-    .segmented button:hover { color: var(--text); background: var(--raised); box-shadow: none; }
-    .segmented button[aria-pressed="true"] { color: var(--text); background: var(--btn-bg); box-shadow: var(--btn-shadow); }
+    .segmented button[aria-pressed="false"]:hover { color: var(--text); background: var(--raised); box-shadow: none; }
+    .segmented button[aria-pressed="true"] { color: var(--text); background: transparent; box-shadow: none; }
     .segmented button:disabled, .segmented button:disabled:hover { color: var(--line-strong); background: transparent; opacity: 1; }
 
     /* ---------- login helpers ---------- */
@@ -350,18 +360,28 @@
     .control { display: inline-flex; align-items: center; gap: .5rem; }
 
     /* console Card: neutral-900 surface, 1px border, rounded-lg, hover to neutral-800 */
-    .card-surface { background: var(--surface); border: 1px solid var(--line); border-radius: .5rem; transition: border-color .15s; }
+    .card-surface { background: var(--surface); border: 1px solid var(--line); border-radius: .5rem; transition: border-color .15s, background-color .22s ease; }
     .card-surface:hover { border-color: var(--line-strong); }
-    .sheet { background: var(--surface); border: 1px solid var(--line); border-radius: .5rem; }
+    .sheet { background: var(--surface); border: 1px solid var(--line); border-radius: .5rem; transition: background-color .22s ease, border-color .22s ease; }
 
-    /* YouTube sign-in notice: same card language, amber accent for action needed. */
+    /* YouTube sign-in notice: same card language, amber accent for action needed.
+       The grid wrapper animates height so it slides open instead of snapping. */
+    .auth-slot {
+      display: grid; grid-template-rows: 0fr; opacity: 0;
+      transition: grid-template-rows .38s cubic-bezier(.23,1,.32,1), opacity .28s ease;
+    }
+    .auth-slot[hidden] { display: none; }
+    .auth-slot.show { grid-template-rows: 1fr; opacity: 1; }
+    .auth-clip { overflow: hidden; min-height: 0; }
     .auth-banner {
       display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; flex-wrap: wrap;
       padding: .875rem 1rem;
       border-color: color-mix(in srgb, #f59e0b 34%, var(--line));
       background: linear-gradient(180deg, rgb(245 158 11 / .07), rgb(245 158 11 / .025)), var(--surface);
+      transform: translateY(-4px);
+      transition: transform .38s cubic-bezier(.23,1,.32,1), background-color .22s ease, border-color .22s ease;
     }
-    .auth-banner[hidden] { display: none; }
+    .auth-slot.show .auth-banner { transform: none; }
     .auth-main { min-width: 0; display: flex; flex-direction: column; gap: .25rem; }
     .auth-title { display: flex; align-items: center; gap: .5rem; color: var(--text); font-size: .875rem; font-weight: 600; letter-spacing: -.02em; }
     .auth-dot { width: .4375rem; height: .4375rem; border-radius: .125rem; background: #f59e0b; box-shadow: 0 0 8px rgb(245 158 11 / .55); }
@@ -465,11 +485,16 @@
       color: var(--text); background: var(--surface); border: 1px solid var(--line-strong);
       box-shadow: 0 10px 25px -5px rgb(0 0 0 / .25), 0 4px 10px -4px rgb(0 0 0 / .2);
       font-size: .8125rem; font-weight: 500; letter-spacing: -.01em;
-      opacity: 0; transform: translateY(6px); pointer-events: none;
-      transition: opacity .15s ease, transform .15s ease;
+      opacity: 0; transform: translateY(10px); pointer-events: none;
+      transition: opacity .22s ease, transform .28s cubic-bezier(.23,1,.32,1);
     }
     #toast.show { opacity: 1; transform: translateY(0); }
     #toast::before { content: "✔"; color: #10b981; font-weight: 700; }
+    @media (prefers-reduced-motion: no-preference) {
+      ::view-transition-old(root), ::view-transition-new(root) {
+        animation-duration: .28s; animation-timing-function: cubic-bezier(.23,1,.32,1);
+      }
+    }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation: none !important; transition: none !important; }
     }
@@ -560,6 +585,7 @@
           <span class="control">
             <span class="control-label" id="refresh-rate-label">Update every</span>
             <div class="segmented" role="group" aria-labelledby="refresh-rate-label">
+              <span class="segmented-thumb" aria-hidden="true"></span>
               <button type="button" data-interval="50" aria-pressed="false" title="Update every 50 milliseconds">50 ms</button>
               <button type="button" data-interval="250" aria-pressed="true" title="Update every 250 milliseconds">250 ms</button>
               <button type="button" data-interval="1000" aria-pressed="false" title="Update every 1 second">1 s</button>
@@ -581,17 +607,21 @@
         </div>
       </div>
 
-      <section id="yt-auth" class="sheet auth-banner" hidden aria-live="polite">
-        <div class="auth-main">
-          <div class="auth-title"><span class="auth-dot"></span>YouTube sign-in required</div>
-          <p class="auth-desc">Music can't play until you approve this one-time sign-in. Use a burner Google account, never your main one.</p>
-          <div class="auth-actions">
-            <a id="yt-auth-link" class="auth-link" href="https://www.google.com/device" target="_blank" rel="noopener noreferrer">Open google.com/device</a>
-            <span class="auth-code-line">Code: <span id="yt-auth-code" class="auth-code" role="button" tabindex="0" title="Click to copy code">-</span></span>
-          </div>
-          <p class="auth-expiry" id="yt-auth-expiry"></p>
+      <div class="auth-slot" id="yt-auth-slot" hidden>
+        <div class="auth-clip">
+          <section id="yt-auth" class="sheet auth-banner" aria-live="polite">
+            <div class="auth-main">
+              <div class="auth-title"><span class="auth-dot"></span>YouTube sign-in required</div>
+              <p class="auth-desc">Music can't play until you approve this one-time sign-in. Use a burner Google account, never your main one.</p>
+              <div class="auth-actions">
+                <a id="yt-auth-link" class="auth-link" href="https://www.google.com/device" target="_blank" rel="noopener noreferrer">Open google.com/device</a>
+                <span class="auth-code-line">Code: <span id="yt-auth-code" class="auth-code" role="button" tabindex="0" title="Click to copy code">-</span></span>
+              </div>
+              <p class="auth-expiry" id="yt-auth-expiry"></p>
+            </div>
+          </section>
         </div>
-      </section>
+      </div>
 
       <div class="charts">
         <article class="sheet chart" style="--series:var(--series-1)">
@@ -667,13 +697,53 @@
       networkCurrent: document.querySelector("#network-current"),
       networkStatus: document.querySelector("#network-status")
     };
-    const ytAuthCard = document.querySelector("#yt-auth");
+    const ytAuthSlot = document.querySelector("#yt-auth-slot");
     const ytAuthLink = document.querySelector("#yt-auth-link");
     const ytAuthCode = document.querySelector("#yt-auth-code");
     const ytAuthExpiry = document.querySelector("#yt-auth-expiry");
+    const segmented = document.querySelector(".segmented");
+    const segmentedThumb = segmented?.querySelector(".segmented-thumb");
     const toast = document.querySelector("#toast");
     let toastTimer;
+    let ytAuthHideTimer;
+    let ytAuthShown = false;
     let lastYtPrompt = null;
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    function swapView(update) {
+      if (document.startViewTransition && !reducedMotion.matches) {
+        document.startViewTransition(update);
+      } else {
+        update();
+      }
+    }
+    function setYtAuthVisible(show) {
+      if (show) {
+        clearTimeout(ytAuthHideTimer);
+        if (ytAuthShown) return;
+        ytAuthShown = true;
+        ytAuthSlot.hidden = false;
+        requestAnimationFrame(() => ytAuthSlot.classList.add("show"));
+      } else {
+        if (!ytAuthShown) return;
+        ytAuthShown = false;
+        ytAuthSlot.classList.remove("show");
+        clearTimeout(ytAuthHideTimer);
+        ytAuthHideTimer = setTimeout(() => { ytAuthSlot.hidden = true; }, 400);
+      }
+    }
+    function positionSegmentedThumb() {
+      if (!segmented || !segmentedThumb) return;
+      const active = segmented.querySelector('button[aria-pressed="true"]');
+      if (!active || !active.offsetWidth) return;
+      segmentedThumb.style.width = `${active.offsetWidth}px`;
+      segmentedThumb.style.height = `${active.offsetHeight}px`;
+      segmentedThumb.style.transform = `translate(${active.offsetLeft}px, ${active.offsetTop}px)`;
+      // Enable the slide transition only after the thumb has its first real
+      // position, so the dashboard reveal does not animate it in from zero.
+      if (!segmented.classList.contains("ready")) {
+        requestAnimationFrame(() => segmented.classList.add("ready"));
+      }
+    }
     function showToast(message) {
       toast.textContent = message;
       toast.classList.add("show");
@@ -798,6 +868,7 @@
       document.querySelectorAll(".sample-note").forEach(note => {
         note.textContent = `every ${intervalLabel(refreshIntervalMs)}`;
       });
+      positionSegmentedThumb();
     }
 
     function setRefreshInterval(ms) {
@@ -1012,7 +1083,10 @@
       const on = label?.querySelector("span.on");
       if (label && on) label.style.width = on.offsetWidth + "px";
     }
-    if (document.fonts?.ready) document.fonts.ready.then(sizeConnectionLabel);
+    if (document.fonts?.ready) document.fonts.ready.then(() => {
+      sizeConnectionLabel();
+      positionSegmentedThumb();
+    });
     function setConnection(state, text) {
       connection.classList.toggle("online", state === "online");
       connection.classList.toggle("offline", state === "offline");
@@ -1069,9 +1143,13 @@
       pauseButton.setAttribute("aria-pressed", String(paused));
     }
     function showLogin(message = "") {
-      dashboard.classList.remove("active");
-      login.hidden = false;
-      document.querySelector("#login-error").textContent = message;
+      const reveal = () => {
+        dashboard.classList.remove("active");
+        login.hidden = false;
+        document.querySelector("#login-error").textContent = message;
+      };
+      if (dashboard.classList.contains("active") || login.hidden) swapView(reveal);
+      else reveal();
     }
     async function refresh() {
       if (!password || refreshing) return;
@@ -1089,8 +1167,13 @@
         const cpu = Math.min(100, (stats.cpu?.lavalinkLoad || 0) * 100);
         const ram = stats.memory?.processResident ?? stats.memory?.used ?? 0;
         const players = stats.players || 0, playing = stats.playingPlayers || 0;
-        login.hidden = true;
-        dashboard.classList.add("active");
+        if (!login.hidden || !dashboard.classList.contains("active")) {
+          swapView(() => {
+            login.hidden = true;
+            dashboard.classList.add("active");
+            positionSegmentedThumb();
+          });
+        }
         if (!paused) setConnection("online", "Live");
         els.lastUpdate.textContent = `Updated ${new Date().toLocaleTimeString()}`;
         els.uptime.innerHTML = formatUptime(stats.uptime || 0);
@@ -1117,7 +1200,6 @@
         const ytAuth = stats.youtubeAuth || {};
         const ytPrompt = ytAuth.prompt;
         if (ytAuth.enabled && ytPrompt) {
-          ytAuthCard.hidden = false;
           const authUrl = ytPrompt.url || "https://www.google.com/device";
           ytAuthLink.href = authUrl;
           ytAuthLink.textContent = `Open ${authUrl.replace(/^https?:\/\//, "")}`;
@@ -1127,9 +1209,10 @@
           ytAuthExpiry.textContent = Number.isFinite(expires)
             ? `Waiting for approval, code expires in ${Math.max(1, Math.ceil(expires / 60))} min.`
             : "Waiting for approval...";
+          setYtAuthVisible(true);
           lastYtPrompt = ytPrompt.code || "pending";
         } else {
-          ytAuthCard.hidden = true;
+          setYtAuthVisible(false);
           if (lastYtPrompt) {
             showToast(ytAuth.oauthConfigured || ytAuth.configured
               ? "YouTube sign-in complete!"
@@ -1218,7 +1301,10 @@
       passwordInput.value = "";
       setConnection("idle", "Disconnected");
     });
-    window.addEventListener("resize", redraw);
+    window.addEventListener("resize", () => {
+      positionSegmentedThumb();
+      redraw();
+    });
     if (window.ResizeObserver) {
       const chartObserver = new ResizeObserver(() => redraw());
       document.querySelectorAll(".chart canvas").forEach(canvas => chartObserver.observe(canvas));
