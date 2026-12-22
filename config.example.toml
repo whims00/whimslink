@@ -6,9 +6,38 @@
 host = "0.0.0.0"
 port = 2333
 password = "change-me-to-something-long"
+# Host/IP shown in the startup links (http://<public_host>:<port>). Leave
+# empty to auto-detect the VPS's public address; set this on NAT/Pterodactyl
+# hosts where the container's own address is private and unreachable from
+# outside. Env override: WHIMSLINK_PUBLIC_HOST.
+public_host = ""
 
 [sources.youtube]
 enabled = true
+# Session auth, for hosts where YouTube refuses anonymous clients with
+# LOGIN_REQUIRED ("Sign in to confirm you're not a bot") - common on
+# datacenter IPs. All optional; without them playback uses anonymous
+# clients only, which works fine on residential IPs.
+#
+# OAuth refresh tokens ("1//...") for the authenticated TV / AndroidVR
+# clients, tried after the anonymous ones. Mint one with YOUR OWN burner
+# Google account (never your main account - YouTube can ban accounts used
+# for automated playback, and a token grants full account access):
+#   whimslink get-oauth-token android-vr
+#   whimslink get-oauth-token tv
+# then paste the printed token below. TV and Android VR tokens are not
+# interchangeable. Multiple tokens rotate if one stops working.
+# Env overrides: WHIMSLINK_YOUTUBE_TV_REFRESH_TOKEN(S) and
+# WHIMSLINK_YOUTUBE_ANDROID_VR_REFRESH_TOKEN(S) (comma-separated).
+tv_refresh_tokens = []
+android_vr_refresh_tokens = []
+# Alternative: a Netscape-format cookies.txt exported from a logged-in
+# YouTube session, sent on player requests (or set cookies = "..." to a raw
+# Cookie header value). Env: WHIMSLINK_YOUTUBE_COOKIE_FILE /
+# WHIMSLINK_YOUTUBE_COOKIES. Cookies expire and rotate often; OAuth above
+# is more durable. Use a throwaway account either way.
+cookie_file = ""
+cookies = ""
 
 [sources.soundcloud]
 enabled = true

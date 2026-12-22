@@ -260,7 +260,7 @@ impl YoutubeSource {
     }
 
     async fn load_video(&self, id: &str) -> Result<Value, String> {
-        let details = crate::ytstream::video_details(id)
+        let details = crate::ytstream::video_details(self.auth(), id)
             .await
             .map_err(|reason| format!("This video is not available: {reason}"))?;
         let track = track_from_details(&details).ok_or("YouTube sent no video details.")?;

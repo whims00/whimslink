@@ -10,8 +10,9 @@
 
 use crate::{
     cache::{backoff, BreakerPermit, CacheStats, CircuitBreaker, SingleFlight, TtlCache},
-    config::{CacheConfig, ResolveConfig},
+    config::{CacheConfig, ResolveConfig, YoutubeConfig},
     sources::track::Track,
+    ytstream::YtAuth,
 };
 use reqwest::{header, Client, StatusCode};
 use serde_json::{json, Value};
@@ -82,6 +83,9 @@ pub struct YoutubeSource {
     misses: Arc<TtlCache<Arc<str>>>,
     flights: Arc<SingleFlight<Arc<Track>>>,
     breaker: Arc<CircuitBreaker>,
+    /// YouTube session auth for playback (OAuth refresh tokens, cookies).
+    /// Built once from config and shared with the native streamer.
+    auth: Arc<YtAuth>,
     attempts: usize,
     disk: Option<String>,
     resolved: Arc<AtomicU64>,
@@ -90,7 +94,8 @@ pub struct YoutubeSource {
 }
 
 impl YoutubeSource {
-    pub fn new(enabled: bool, resolve: &ResolveConfig, cache: &CacheConfig) -> Self {
+    pub fn new(config: &YoutubeConfig, resolve: &ResolveConfig, cache: &CacheConfig) -> Self {
+        let enabled = config.enabled;
         let client = Client::builder()
             .timeout(Duration::from_secs(resolve.request_timeout_seconds.max(1)))
             .pool_max_idle_per_host(32)
@@ -117,6 +122,7 @@ impl YoutubeSource {
                 resolve.breaker_threshold,
                 Duration::from_secs(resolve.breaker_cooldown_seconds.max(1)),
             )),
+            auth: Arc::new(YtAuth::from_config(config)),
             attempts: resolve.request_attempts.max(1),
             disk: cache.disk.then(|| cache.disk_path.clone()),
             resolved: Arc::new(AtomicU64::new(0)),
@@ -125,6 +131,11 @@ impl YoutubeSource {
         };
         source.restore_disk_cache();
         source
+    }
+
+    /// Session auth shared with the native YouTube streamer.
+    pub fn auth(&self) -> &Arc<YtAuth> {
+        &self.auth
     }
 
     pub async fn resolve_spotify_track(&self, track: &Track) -> Result<Arc<Track>, String> {

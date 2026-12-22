@@ -4,6 +4,7 @@ mod cache;
 mod config;
 mod logger;
 mod metrics;
+mod network;
 mod players;
 mod playback;
 mod sessions;
@@ -41,7 +42,7 @@ pub(crate) fn test_state() -> Arc<AppState> {
     let config = config::Config::default();
     let spotify = sources::spotify::SpotifySource::new(&config.sources.spotify, &config.resolve, &config.cache)
         .expect("spotify source");
-    let youtube = sources::youtube::YoutubeSource::new(false, &config.resolve, &config.cache);
+    let youtube = sources::youtube::YoutubeSource::new(&config.sources.youtube, &config.resolve, &config.cache);
     let state = Arc::new(AppState {
         spotify,
         youtube,
@@ -78,6 +79,37 @@ pub(crate) fn install_session_cleanup(state: &Arc<AppState>) {
 
 #[tokio::main]
 async fn main() {
+    // `whimslink get-oauth-token tv|android-vr` mints a YouTube OAuth refresh
+    // token via the device-code flow and exits; it does not start the server.
+    {
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some("get-oauth-token") {
+            let which = args.next().unwrap_or_else(|| "android-vr".to_string());
+            let Some(kind) = ytstream::OAuthKind::parse(&which) else {
+                eprintln!("usage: whimslink get-oauth-token <tv|android-vr>");
+                std::process::exit(2);
+            };
+            match ytstream::acquire_oauth_refresh_token(kind).await {
+                Ok(token) => {
+                    let key = match kind {
+                        ytstream::OAuthKind::Tv => "tv_refresh_tokens",
+                        ytstream::OAuthKind::AndroidVr => "android_vr_refresh_tokens",
+                    };
+                    println!("\nAuthorization granted. Refresh token ({key}):");
+                    println!("{token}");
+                    println!("\nAdd it to config.toml under [sources.youtube], e.g.:");
+                    println!("  {key} = [\"{token}\"]");
+                    println!("Keep it secret: anyone with it controls that Google account.");
+                    std::process::exit(0);
+                }
+                Err(error) => {
+                    eprintln!("could not obtain a refresh token: {error}");
+                    std::process::exit(1);
+                }
+            }
+        }
+    }
+
     let boot = Instant::now();
 
     let (config, created) = match config::Config::load() {
@@ -114,6 +146,9 @@ async fn main() {
     let yt = &config.sources.youtube;
     if yt.enabled {
         info!(tag = "sources", "YouTube enabled (HTTP search).");
+        if let Some(auth) = ytstream::YtAuth::from_config(yt).describe() {
+            info!(tag = "sources", "YouTube session auth: {auth}.");
+        }
     } else {
         info!(tag = "sources", "YouTube disabled.");
     }
@@ -199,7 +234,7 @@ async fn main() {
         }
     };
     let youtube = sources::youtube::YoutubeSource::new(
-        config.sources.youtube.enabled,
+        &config.sources.youtube,
         &config.resolve,
         &config.cache,
     );
@@ -272,6 +307,29 @@ async fn main() {
         tag = "http",
         "Dashboard available at http://127.0.0.1:{}/.", state.config.server.port
     );
+    // Under the local line, the address other people (e.g. a bot connecting
+    // to this node on a VPS) should actually use: the public address when it
+    // can be detected or configured, not 127.0.0.1 or the container/LAN IP.
+    let wildcard_bind = matches!(state.config.server.host.as_str(), "0.0.0.0" | "::");
+    let detected_public = if wildcard_bind && state.config.server.public_host.trim().is_empty() {
+        network::public_ip().await
+    } else {
+        None
+    };
+    let hosts = network::advertised_hosts(
+        &state.config.server.host,
+        &state.config.server.public_host,
+        detected_public,
+    );
+    if let Some((kind, host)) = hosts.first() {
+        if (*kind == "public" || *kind == "configured") && host != "127.0.0.1" {
+            info!(
+                tag = "http",
+                "Dashboard available at http://{host}:{}/ (VPS/public address, use this one from outside this machine).",
+                state.config.server.port
+            );
+        }
+    }
     info!(
         tag = "boot",
         ok = true,

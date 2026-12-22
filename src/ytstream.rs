@@ -5,13 +5,19 @@
 //   1. Ask YouTube's innertube `player` endpoint for the stream URL while
 //      pretending to be an app client (VisionOS, IOS, Android VR, Android).
 //      These clients hand out plain URLs, no signature cipher or PO token.
-//   2. Download the audio with small HTTP/1.1 Range requests that look like a
+//   2. When YouTube refuses every anonymous client with LOGIN_REQUIRED
+//      ("Sign in to confirm you're not a bot", typical on datacenter IPs),
+//      fall back to the OAuth-authenticated AndroidVR_OAUTH and TV clients
+//      (`Authorization: Bearer` from a Google refresh token) and, when a
+//      cookie header is configured, send it on every player request.
+//   3. Download the audio with small HTTP/1.1 Range requests that look like a
 //      browser player (206 responses, one chunk at a time).
-//   3. If a chunk is refused (403/404/bad range), move on to the next client,
+//   4. If a chunk is refused (403/404/bad range), move on to the next client,
 //      get a fresh URL for the same itag and continue from the same byte.
 //
 // The bytes are written to ffmpeg's stdin, ffmpeg does the Opus encoding.
 
+use crate::config::YoutubeConfig;
 use reqwest::{header, Client, StatusCode};
 use serde_json::{json, Value};
 use std::{
@@ -22,6 +28,8 @@ use tokio::{io::AsyncWriteExt, process::ChildStdin, sync::mpsc};
 use tracing::{debug, info, warn};
 
 const PLAYER_URL: &str = "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false";
+const TOKEN_URL: &str = "https://www.youtube.com/o/oauth2/token";
+const DEVICE_CODE_URL: &str = "https://www.youtube.com/o/oauth2/device/code";
 const VISITOR_URL: &str = "https://music.youtube.com/sw.js_data";
 const VISITOR_TTL: Duration = Duration::from_secs(3600);
 
@@ -42,6 +50,340 @@ const RECOVER_BASE_DELAY: Duration = Duration::from_secs(2);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(8);
 const MAX_TRANSIENT_RETRIES: u32 = 3;
 
+/// Which embedded Google OAuth client a refresh token was issued to. The
+/// client id/secret pairs are the public ones embedded in YouTube's TV and
+/// VR apps (the same ones NodeLink's `OAuth.ts` uses); a refresh token only
+/// exchanges against the client that issued it, so TV and Android VR tokens
+/// are configured separately.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OAuthKind {
+    Tv,
+    AndroidVr,
+}
+
+impl OAuthKind {
+    fn client_id(self) -> &'static str {
+        match self {
+            Self::Tv => "861556708454-d6dlm3lh05idd8npek18k6be8ba3oc68.apps.googleusercontent.com",
+            Self::AndroidVr => {
+                "652469312169-4lvs9bnhr9lpns9v451j5oivd81vjvu1.apps.googleusercontent.com"
+            }
+        }
+    }
+
+    fn client_secret(self) -> &'static str {
+        match self {
+            Self::Tv => "SboVhoG9s0rNafixCSGGKXAT",
+            Self::AndroidVr => "3fTWrBJI5Uojm1TK7_iJCW5Z",
+        }
+    }
+
+    fn scopes(self) -> &'static str {
+        match self {
+            Self::Tv => "http://gdata.youtube.com https://www.googleapis.com/auth/youtube",
+            Self::AndroidVr => "https://www.googleapis.com/auth/youtube",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tv => "TV",
+            Self::AndroidVr => "AndroidVR_OAUTH",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "tv" => Some(Self::Tv),
+            "android-vr" | "androidvr" | "android_vr" | "vr" => Some(Self::AndroidVr),
+            _ => None,
+        }
+    }
+}
+
+struct OAuthState {
+    access_token: Option<String>,
+    expires_at: Option<Instant>,
+    next: usize,
+}
+
+/// Refresh-token holder for one OAuth client. Access tokens are exchanged
+/// lazily, cached until shortly before they expire, and rotated to the next
+/// configured refresh token when an exchange fails (revoked token etc.).
+/// Token values are never logged.
+struct OAuthClient {
+    kind: OAuthKind,
+    refresh_tokens: Vec<String>,
+    state: tokio::sync::Mutex<OAuthState>,
+}
+
+impl Default for OAuthClient {
+    fn default() -> Self {
+        Self::new(OAuthKind::Tv, Vec::new())
+    }
+}
+
+impl OAuthClient {
+    fn new(kind: OAuthKind, refresh_tokens: Vec<String>) -> Self {
+        // Google refresh tokens start with `1//`; anything else cannot be one.
+        let refresh_tokens = refresh_tokens
+            .into_iter()
+            .map(|token| token.trim().to_string())
+            .filter(|token| token.starts_with("1//"))
+            .collect();
+        Self {
+            kind,
+            refresh_tokens,
+            state: tokio::sync::Mutex::new(OAuthState {
+                access_token: None,
+                expires_at: None,
+                next: 0,
+            }),
+        }
+    }
+
+    fn configured(&self) -> bool {
+        !self.refresh_tokens.is_empty()
+    }
+
+    async fn access_token(&self, http: &Client) -> Option<String> {
+        if self.refresh_tokens.is_empty() {
+            return None;
+        }
+        let mut state = self.state.lock().await;
+        if let (Some(token), Some(expires_at)) = (&state.access_token, state.expires_at) {
+            if Instant::now() < expires_at {
+                return Some(token.clone());
+            }
+        }
+        let count = self.refresh_tokens.len();
+        for _ in 0..count {
+            let index = state.next % count;
+            let refresh = self.refresh_tokens[index].clone();
+            match exchange_refresh_token(http, self.kind, &refresh).await {
+                Some((token, expires_in)) => {
+                    let ttl = Duration::from_secs(expires_in.saturating_sub(30).max(1));
+                    state.expires_at = Some(Instant::now() + ttl);
+                    state.access_token = Some(token.clone());
+                    state.next = index;
+                    return Some(token);
+                }
+                None => state.next = (index + 1) % count,
+            }
+        }
+        state.access_token = None;
+        state.expires_at = None;
+        None
+    }
+
+    async fn invalidate(&self) {
+        let mut state = self.state.lock().await;
+        state.access_token = None;
+        state.expires_at = None;
+        if !self.refresh_tokens.is_empty() {
+            state.next = (state.next + 1) % self.refresh_tokens.len();
+        }
+    }
+}
+
+/// Parses a token-endpoint JSON body into (access_token, expires_in secs).
+fn parse_token_response(body: &Value) -> Option<(String, u64)> {
+    let token = body.get("access_token")?.as_str()?.to_string();
+    if token.is_empty() {
+        return None;
+    }
+    let expires_in = body
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .unwrap_or(3600);
+    Some((token, expires_in))
+}
+
+/// `application/x-www-form-urlencoded` body for the OAuth endpoints.
+fn form_body(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(key, value)| format!("{}={}", form_encode(key), form_encode(value)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn form_encode(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => {
+                out.push('%');
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0xF) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+async fn post_form(http: &Client, url: &str, body: &str) -> Option<Value> {
+    let response = http
+        .post(url)
+        .timeout(Duration::from_secs(15))
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(body.to_string())
+        .send()
+        .await
+        .ok()?;
+    if response.status() != StatusCode::OK {
+        return None;
+    }
+    response.json().await.ok()
+}
+
+/// Exchanges one refresh token for a short-lived access token.
+async fn exchange_refresh_token(
+    http: &Client,
+    kind: OAuthKind,
+    refresh_token: &str,
+) -> Option<(String, u64)> {
+    let body = form_body(&[
+        ("grant_type", "refresh_token"),
+        ("client_id", kind.client_id()),
+        ("client_secret", kind.client_secret()),
+        ("refresh_token", refresh_token),
+    ]);
+    let json = post_form(http, TOKEN_URL, &body).await?;
+    parse_token_response(&json)
+}
+
+/// Turns a Netscape `cookies.txt` export into a `Cookie` header value,
+/// keeping only youtube.com/google.com cookies.
+fn cookie_header_from_netscape(text: &str) -> Option<String> {
+    let mut pairs: Vec<String> = Vec::new();
+    for raw_line in text.lines() {
+        // curl/yt-dlp exports mark HttpOnly cookies with a `#HttpOnly_` prefix.
+        let line = raw_line
+            .strip_prefix("#HttpOnly_")
+            .unwrap_or(raw_line)
+            .trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() < 7 {
+            continue;
+        }
+        let domain = fields[0];
+        if !domain.contains("youtube.com") && !domain.contains("google.com") {
+            continue;
+        }
+        let (name, value) = (fields[5], fields[6]);
+        if !name.is_empty() {
+            pairs.push(format!("{name}={value}"));
+        }
+    }
+    (!pairs.is_empty()).then(|| pairs.join("; "))
+}
+
+/// Everything WhimsLink can present to YouTube to prove it is not a bot:
+/// OAuth bearers for the TV/AndroidVR_OAUTH clients and an optional cookie
+/// header for the anonymous clients. Empty by default; shared via `Arc`.
+#[derive(Default)]
+pub struct YtAuth {
+    tv: OAuthClient,
+    android_vr: OAuthClient,
+    cookie_header: Option<Arc<str>>,
+}
+
+impl YtAuth {
+    pub fn from_config(config: &YoutubeConfig) -> Self {
+        let cookie_header = {
+            let raw = config.cookies.trim();
+            if !raw.is_empty() {
+                Some(Arc::from(raw))
+            } else if !config.cookie_file.trim().is_empty() {
+                match std::fs::read_to_string(config.cookie_file.trim()) {
+                    Ok(text) => match cookie_header_from_netscape(&text) {
+                        Some(header) => Some(Arc::from(header.as_str())),
+                        None => {
+                            warn!(
+                                tag = "youtube",
+                                "No youtube.com cookies found in {}; cookie auth disabled.",
+                                config.cookie_file
+                            );
+                            None
+                        }
+                    },
+                    Err(error) => {
+                        warn!(
+                            tag = "youtube",
+                            "Could not read cookie file {} ({error}); cookie auth disabled.",
+                            config.cookie_file
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        };
+        Self {
+            tv: OAuthClient::new(OAuthKind::Tv, config.tv_refresh_tokens.clone()),
+            android_vr: OAuthClient::new(
+                OAuthKind::AndroidVr,
+                config.android_vr_refresh_tokens.clone(),
+            ),
+            cookie_header,
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.tv.configured() || self.android_vr.configured() || self.cookie_header.is_some()
+    }
+
+    /// One-line, secret-free summary for the startup log.
+    pub fn describe(&self) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if self.tv.configured() {
+            parts.push(format!(
+                "TV OAuth ({} token(s))",
+                self.tv.refresh_tokens.len()
+            ));
+        }
+        if self.android_vr.configured() {
+            parts.push(format!(
+                "AndroidVR OAuth ({} token(s))",
+                self.android_vr.refresh_tokens.len()
+            ));
+        }
+        if self.cookie_header.is_some() {
+            parts.push("cookies".to_string());
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+
+    fn cookie(&self) -> Option<&str> {
+        self.cookie_header.as_deref()
+    }
+
+    async fn bearer_for(&self, http: &Client, oauth: Option<OAuthKind>) -> Option<String> {
+        match oauth {
+            None => None,
+            Some(OAuthKind::Tv) => self.tv.access_token(http).await,
+            Some(OAuthKind::AndroidVr) => self.android_vr.access_token(http).await,
+        }
+    }
+
+    async fn invalidate(&self, oauth: Option<OAuthKind>) {
+        match oauth {
+            Some(OAuthKind::Tv) => self.tv.invalidate().await,
+            Some(OAuthKind::AndroidVr) => self.android_vr.invalidate().await,
+            None => {}
+        }
+    }
+}
+
 struct Profile {
     name: &'static str,
     client_name: &'static str,
@@ -54,11 +396,18 @@ struct Profile {
     android_sdk: Option<&'static str>,
     player_params: Option<&'static str>,
     utc_offset: bool,
+    browser_name: Option<&'static str>,
+    browser_version: Option<&'static str>,
+    /// Set for the OAuth-only clients: skipped unless a bearer token can be
+    /// obtained, mirroring NodeLink's `rejectOAuthClientWithoutToken`.
+    oauth: Option<OAuthKind>,
 }
 
-/// Client identities taken from NodeLink, in its playback order, keeping only
-/// the ones that need neither a signature cipher nor an OAuth login.
-const PROFILES: [Profile; 4] = [
+/// Client identities taken from NodeLink, in its playback order, keeping the anonymous
+/// ones that need neither a signature cipher nor an OAuth login, followed by
+/// the OAuth-authenticated AndroidVR_OAUTH and TV clients, which are skipped
+/// unless `YtAuth` can mint a bearer token for them.
+const PROFILES: [Profile; 6] = [
     Profile {
         name: "VisionOS",
         client_name: "VISIONOS",
@@ -71,6 +420,9 @@ const PROFILES: [Profile; 4] = [
         android_sdk: None,
         player_params: Some("2AMB"),
         utc_offset: false,
+        browser_name: None,
+        browser_version: None,
+        oauth: None,
     },
     Profile {
         name: "IOS",
@@ -84,6 +436,9 @@ const PROFILES: [Profile; 4] = [
         android_sdk: None,
         player_params: Some("2AMB"),
         utc_offset: true,
+        browser_name: None,
+        browser_version: None,
+        oauth: None,
     },
     Profile {
         name: "AndroidVR",
@@ -97,6 +452,9 @@ const PROFILES: [Profile; 4] = [
         android_sdk: Some("32"),
         player_params: None,
         utc_offset: false,
+        browser_name: None,
+        browser_version: None,
+        oauth: None,
     },
     Profile {
         name: "Android",
@@ -110,6 +468,41 @@ const PROFILES: [Profile; 4] = [
         android_sdk: Some("34"),
         player_params: None,
         utc_offset: false,
+        browser_name: None,
+        browser_version: None,
+        oauth: None,
+    },
+    Profile {
+        name: "AndroidVR_OAUTH",
+        client_name: "ANDROID_VR",
+        client_version: "1.65.10",
+        user_agent: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        device_make: Some("Meta"),
+        device_model: None,
+        os_name: "Android",
+        os_version: "12L",
+        android_sdk: Some("32"),
+        player_params: Some("2AMB"),
+        utc_offset: false,
+        browser_name: None,
+        browser_version: None,
+        oauth: Some(OAuthKind::AndroidVr),
+    },
+    Profile {
+        name: "TV",
+        client_name: "TVHTML5",
+        client_version: "7.20260708.13.02",
+        user_agent: "Mozilla/5.0 (SMART-TV; Linux; Tizen 8.0) Cobalt/Version (unlike Gecko) v8/11.4.233.17-gold Starboard/16, Tizen;Samsung;KantM_2024;8.0/2300.0 (Samsung, QN90D_98, Wired",
+        device_make: None,
+        device_model: None,
+        os_name: "",
+        os_version: "",
+        android_sdk: None,
+        player_params: Some("2AMB"),
+        utc_offset: false,
+        browser_name: Some("Cobalt"),
+        browser_version: Some("25.lts.40.1035033-gold"),
+        oauth: Some(OAuthKind::Tv),
     },
 ];
 
@@ -125,6 +518,14 @@ impl Profile {
             "gl": "US",
         });
         if let Some(object) = client.as_object_mut() {
+            if !self.os_name.is_empty() {
+                object.insert("osName".into(), json!(self.os_name));
+            } else {
+                object.remove("osName");
+            }
+            if self.os_version.is_empty() {
+                object.remove("osVersion");
+            }
             if let Some(value) = self.device_make {
                 object.insert("deviceMake".into(), json!(value));
             }
@@ -133,6 +534,12 @@ impl Profile {
             }
             if let Some(value) = self.android_sdk {
                 object.insert("androidSdkVersion".into(), json!(value));
+            }
+            if let Some(value) = self.browser_name {
+                object.insert("browserName".into(), json!(value));
+            }
+            if let Some(value) = self.browser_version {
+                object.insert("browserVersion".into(), json!(value));
             }
             if self.utc_offset {
                 object.insert("utcOffsetMinutes".into(), json!(0));
@@ -268,8 +675,12 @@ fn playability_summary(player: &Value) -> String {
 }
 
 /// Asks each client in turn, starting at `first`, for a usable audio URL.
+/// OAuth-only clients are skipped (with a note in `failures`) until `auth`
+/// can mint a bearer token for them.
+#[allow(clippy::too_many_arguments)]
 async fn resolve(
     http: &Client,
+    auth: &YtAuth,
     video_id: &str,
     first: usize,
     only_itag: Option<u64>,
@@ -277,8 +688,21 @@ async fn resolve(
     visitor: Option<&str>,
     failures: &mut Vec<String>,
 ) -> Result<Resolved, String> {
-    for index in first..PROFILES.len() {
-        let profile = &PROFILES[index];
+    for (index, profile) in PROFILES.iter().enumerate().skip(first) {
+        let bearer = match profile.oauth {
+            None => None,
+            Some(kind) => match auth.bearer_for(http, Some(kind)).await {
+                Some(token) => Some(token),
+                None => {
+                    failures.push(format!(
+                        "{}: skipped, no working {} refresh token configured",
+                        profile.name,
+                        kind.label()
+                    ));
+                    continue;
+                }
+            },
+        };
         let mut body = json!({
             "context": profile.context(visitor),
             "videoId": video_id,
@@ -296,6 +720,12 @@ async fn resolve(
             .json(&body);
         if let Some(visitor) = visitor {
             request = request.header("X-Goog-Visitor-Id", visitor);
+        }
+        if let Some(token) = &bearer {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        if let Some(cookie) = auth.cookie() {
+            request = request.header(header::COOKIE, cookie);
         }
         let response = match request.send().await {
             Ok(response) => response,
@@ -335,11 +765,18 @@ async fn resolve(
                     profile: index,
                 });
             }
-            None => failures.push(format!(
-                "{}: no usable audio stream ({})",
-                profile.name,
-                playability_summary(&player)
-            )),
+            None => {
+                // A rejected bearer (revoked/flagged account) should not be
+                // retried for the next track: drop it and rotate.
+                if bearer.is_some() {
+                    auth.invalidate(profile.oauth).await;
+                }
+                failures.push(format!(
+                    "{}: no usable audio stream ({})",
+                    profile.name,
+                    playability_summary(&player)
+                ));
+            }
         }
     }
     Err(format!(
@@ -432,9 +869,18 @@ impl Sink {
 }
 
 /// Streams `video_id` into ffmpeg's stdin. ffmpeg handles any format.
-pub async fn feed(video_id: String, sink: ChildStdin, error: Arc<Mutex<String>>) {
+pub async fn feed(
+    auth: Arc<YtAuth>,
+    video_id: String,
+    sink: ChildStdin,
+    error: Arc<Mutex<String>>,
+) {
     let mut sink = Sink::Stdin(sink);
-    finish(&video_id, stream(&video_id, &mut sink, false).await, &error);
+    finish(
+        &video_id,
+        stream(&auth, &video_id, &mut sink, false).await,
+        &error,
+    );
     // Dropping the sink is what tells ffmpeg the input is over, so it has to
     // happen after the error is stored.
     if let Sink::Stdin(mut stdin) = sink {
@@ -445,6 +891,7 @@ pub async fn feed(video_id: String, sink: ChildStdin, error: Arc<Mutex<String>>)
 /// Streams the original Opus packets, with no decode and no re-encode, the
 /// way NodeLink does. Fails when the video has no Opus format.
 pub async fn feed_opus(
+    auth: Arc<YtAuth>,
     video_id: String,
     frames: mpsc::Sender<Vec<u8>>,
     error: Arc<Mutex<String>>,
@@ -456,7 +903,11 @@ pub async fn feed_opus(
         sent: 0,
         skip_ms: seek_ms as f32,
     };
-    finish(&video_id, stream(&video_id, &mut sink, true).await, &error);
+    finish(
+        &video_id,
+        stream(&auth, &video_id, &mut sink, true).await,
+        &error,
+    );
 }
 
 fn finish(video_id: &str, result: Result<(), String>, error: &Arc<Mutex<String>>) {
@@ -466,11 +917,122 @@ fn finish(video_id: &str, result: Result<(), String>, error: &Arc<Mutex<String>>
     }
 }
 
-pub async fn video_details(video_id: &str) -> Result<Value, String> {
+/// Outcome of one device-flow token poll.
+#[derive(Debug, PartialEq, Eq)]
+enum Poll {
+    Pending,
+    SlowDown,
+    Done(String),
+    Failed(String),
+}
+
+fn classify_poll(body: &Value) -> Poll {
+    if let Some(refresh) = body.get("refresh_token").and_then(Value::as_str) {
+        if refresh.starts_with("1//") {
+            return Poll::Done(refresh.to_string());
+        }
+    }
+    match body.get("error").and_then(Value::as_str) {
+        Some("authorization_pending") => Poll::Pending,
+        Some("slow_down") => Poll::SlowDown,
+        Some(error) => Poll::Failed(error.to_string()),
+        None => Poll::Failed("no refresh_token in token response".to_string()),
+    }
+}
+
+/// Mints a new OAuth refresh token via Google's device-code flow
+/// (`whimslink get-oauth-token tv|android-vr`). Prints the verification URL
+/// and code for the operator, then polls until they approve on their device.
+/// The token is only ever printed to stdout; nothing is written to disk.
+pub async fn acquire_oauth_refresh_token(kind: OAuthKind) -> Result<String, String> {
+    let http = http_client()?;
+    let mut device_body = vec![("client_id", kind.client_id()), ("scope", kind.scopes())];
+    // The VR client asks Google to bind the grant to a Quest-like device.
+    let device_id;
+    if kind == OAuthKind::AndroidVr {
+        device_id = uuid::Uuid::new_v4().simple().to_string();
+        device_body.push(("device_id", &device_id));
+        device_body.push(("device_model", "QUEST3"));
+    }
+    let device = post_form(&http, DEVICE_CODE_URL, &form_body(&device_body))
+        .await
+        .ok_or("could not obtain a device code from Google")?;
+    let device_code = device
+        .get("device_code")
+        .and_then(Value::as_str)
+        .ok_or("device code response had no device_code")?
+        .to_string();
+    let user_code = device
+        .get("user_code")
+        .and_then(Value::as_str)
+        .ok_or("device code response had no user_code")?;
+    let verification_url = device
+        .get("verification_url")
+        .and_then(Value::as_str)
+        .unwrap_or("https://www.youtube.com/activate");
+    let mut interval = device
+        .get("interval")
+        .and_then(Value::as_u64)
+        .unwrap_or(5)
+        .max(1);
+    let expires_in = device
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .unwrap_or(1800);
+
+    println!("==================================================================");
+    println!("ALERT: DO NOT USE YOUR MAIN GOOGLE ACCOUNT!");
+    println!("Authorize with a secondary/burner account only - YouTube can ban");
+    println!("accounts used for automated playback.");
+    println!("To authorize, visit: {verification_url}");
+    println!("And enter the code: {user_code}");
+    println!("Waiting for approval (up to {expires_in}s)...");
+    println!("==================================================================");
+
+    let deadline = Instant::now() + Duration::from_secs(expires_in);
+    loop {
+        tokio::time::sleep(Duration::from_secs(interval)).await;
+        if Instant::now() >= deadline {
+            return Err("device code expired before it was approved".to_string());
+        }
+        let body = form_body(&[
+            ("grant_type", "http://oauth.net/grant_type/device/1.0"),
+            ("code", &device_code),
+            ("client_id", kind.client_id()),
+            ("client_secret", kind.client_secret()),
+        ]);
+        // Poll responses are errors until approval, so read the body of
+        // non-200 responses too instead of going through `post_form`.
+        let response = http
+            .post(TOKEN_URL)
+            .timeout(Duration::from_secs(15))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| format!("token poll request failed: {error}"))?;
+        let json: Value = response.json().await.unwrap_or(Value::Null);
+        match classify_poll(&json) {
+            Poll::Done(refresh_token) => return Ok(refresh_token),
+            Poll::Pending => {}
+            Poll::SlowDown => interval += 5,
+            Poll::Failed(reason) => return Err(format!("device authorization failed: {reason}")),
+        }
+    }
+}
+
+pub async fn video_details(auth: &YtAuth, video_id: &str) -> Result<Value, String> {
     let http = http_client()?;
     let visitor = visitor_data(&http).await;
     let mut failures = Vec::new();
     for profile in PROFILES.iter() {
+        let bearer = match profile.oauth {
+            None => None,
+            Some(kind) => match auth.bearer_for(&http, Some(kind)).await {
+                Some(token) => Some(token),
+                None => continue,
+            },
+        };
         let mut body = json!({
             "context": profile.context(visitor.as_deref()),
             "videoId": video_id,
@@ -480,13 +1042,18 @@ pub async fn video_details(video_id: &str) -> Result<Value, String> {
         if let Some(params) = profile.player_params {
             body["params"] = json!(params);
         }
-        let response = http
+        let mut request = http
             .post(PLAYER_URL)
             .timeout(Duration::from_secs(15))
             .header(header::USER_AGENT, profile.user_agent)
-            .json(&body)
-            .send()
-            .await;
+            .json(&body);
+        if let Some(token) = &bearer {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        if let Some(cookie) = auth.cookie() {
+            request = request.header(header::COOKIE, cookie);
+        }
+        let response = request.send().await;
         let player: Value = match response {
             Ok(response) if response.status() == StatusCode::OK => match response.json().await {
                 Ok(player) => player,
@@ -520,7 +1087,12 @@ pub async fn video_details(video_id: &str) -> Result<Value, String> {
     Err(failures.join("; "))
 }
 
-async fn stream(video_id: &str, sink: &mut Sink, opus_only: bool) -> Result<(), String> {
+async fn stream(
+    auth: &YtAuth,
+    video_id: &str,
+    sink: &mut Sink,
+    opus_only: bool,
+) -> Result<(), String> {
     let http = http_client()?;
     let visitor = visitor_data(&http).await;
     let mut failures: Vec<String> = Vec::new();
@@ -539,6 +1111,7 @@ async fn stream(video_id: &str, sink: &mut Sink, opus_only: bool) -> Result<(), 
             None => {
                 let resolved = resolve(
                     &http,
+                    auth,
                     video_id,
                     next_profile,
                     pinned_itag,
@@ -996,6 +1569,118 @@ mod tests {
         payload.extend_from_slice(&[1, 2, 3]);
         let data = element(&[0xA3], &payload);
         assert!(WebmOpus::default().push(&data).is_err());
+    }
+
+    #[test]
+    fn cookie_header_keeps_only_youtube_and_google_cookies() {
+        let text = [
+            "# Netscape HTTP Cookie File",
+            ".youtube.com\tTRUE\t/\tTRUE\t4102444800\tSID\tabc123",
+            "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t4102444800\t__Secure-1PSID\txyz",
+            ".example.com\tTRUE\t/\tFALSE\t4102444800\tother\tnope",
+            "malformed line",
+            ".google.com\tTRUE\t/\tFALSE\t4102444800\tNID\t=nid;",
+        ]
+        .join("\n");
+        assert_eq!(
+            cookie_header_from_netscape(&text).as_deref(),
+            Some("SID=abc123; __Secure-1PSID=xyz; NID==nid;")
+        );
+        assert_eq!(cookie_header_from_netscape("# only comments\n"), None);
+        assert_eq!(cookie_header_from_netscape(""), None);
+    }
+
+    #[test]
+    fn oauth_form_and_token_parsing() {
+        assert_eq!(form_encode("a b+c/d=e&f"), "a%20b%2Bc%2Fd%3De%26f");
+        assert_eq!(form_encode("1//token-_.~"), "1%2F%2Ftoken-_.~");
+        assert_eq!(
+            form_body(&[("grant_type", "refresh_token"), ("k", "v v")]),
+            "grant_type=refresh_token&k=v%20v"
+        );
+        assert_eq!(
+            parse_token_response(&json!({"access_token": "ya29.x", "expires_in": 3599})),
+            Some(("ya29.x".to_string(), 3599))
+        );
+        assert_eq!(
+            parse_token_response(&json!({"access_token": "ya29.x"})),
+            Some(("ya29.x".to_string(), 3600))
+        );
+        assert_eq!(
+            parse_token_response(&json!({"error": "invalid_grant"})),
+            None
+        );
+        assert_eq!(parse_token_response(&json!({"access_token": ""})), None);
+    }
+
+    #[test]
+    fn device_flow_poll_classification() {
+        assert_eq!(
+            classify_poll(&json!({"error": "authorization_pending"})),
+            Poll::Pending
+        );
+        assert_eq!(
+            classify_poll(&json!({"error": "slow_down"})),
+            Poll::SlowDown
+        );
+        assert_eq!(
+            classify_poll(&json!({"error": "access_denied"})),
+            Poll::Failed("access_denied".to_string())
+        );
+        assert_eq!(
+            classify_poll(&json!({"refresh_token": "1//abc", "access_token": "x"})),
+            Poll::Done("1//abc".to_string())
+        );
+        assert!(matches!(classify_poll(&json!({})), Poll::Failed(_)));
+    }
+
+    #[test]
+    fn oauth_auth_only_counts_real_refresh_tokens_and_never_describes_them() {
+        let config = YoutubeConfig {
+            tv_refresh_tokens: vec!["not-a-token".to_string(), "1//tv-secret".to_string()],
+            android_vr_refresh_tokens: vec!["1//vr-secret".to_string()],
+            ..YoutubeConfig::default()
+        };
+        let auth = YtAuth::from_config(&config);
+        assert!(auth.tv.configured());
+        assert_eq!(auth.tv.refresh_tokens.len(), 1);
+        assert!(auth.android_vr.configured());
+        let described = auth.describe().expect("auth should be described");
+        assert!(described.contains("TV OAuth (1 token(s))"), "{described}");
+        assert!(
+            described.contains("AndroidVR OAuth (1 token(s))"),
+            "{described}"
+        );
+        assert!(
+            !described.contains("secret"),
+            "token leaked into log text: {described}"
+        );
+
+        let bare = YtAuth::default();
+        assert!(!bare.is_configured());
+        assert_eq!(bare.describe(), None);
+    }
+
+    #[test]
+    fn oauth_profiles_come_after_the_anonymous_ones() {
+        assert_eq!(PROFILES.len(), 6);
+        assert!(PROFILES[..4].iter().all(|profile| profile.oauth.is_none()));
+        assert_eq!(PROFILES[4].oauth, Some(OAuthKind::AndroidVr));
+        assert_eq!(PROFILES[5].oauth, Some(OAuthKind::Tv));
+        assert_eq!(OAuthKind::parse("tv"), Some(OAuthKind::Tv));
+        assert_eq!(OAuthKind::parse("Android-VR"), Some(OAuthKind::AndroidVr));
+        assert_eq!(OAuthKind::parse("bogus"), None);
+    }
+
+    #[test]
+    fn raw_cookie_config_wins_over_the_cookie_file() {
+        let config = YoutubeConfig {
+            cookies: "  SID=raw  ".to_string(),
+            cookie_file: "/nonexistent/cookies.txt".to_string(),
+            ..YoutubeConfig::default()
+        };
+        let auth = YtAuth::from_config(&config);
+        assert_eq!(auth.cookie(), Some("SID=raw"));
     }
 
     #[test]

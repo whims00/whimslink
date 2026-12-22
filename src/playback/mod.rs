@@ -473,6 +473,7 @@ impl TrackTask {
             self.base_ms,
             self.volume,
             &self.context.audio,
+            self.context.youtube.auth(),
             stream.as_ref(),
         )
         .await?;
@@ -1001,7 +1002,7 @@ impl TrackTask {
         tokio::spawn(async move {
             let result = async {
                 let (resolved, stream) = prepare_source(&context, &track).await?;
-                start_pipeline(&resolved, target_ms, volume, &context.audio, stream.as_ref()).await
+                start_pipeline(&resolved, target_ms, volume, &context.audio, context.youtube.auth(), stream.as_ref()).await
             }
             .await;
             let _ = tx.send(SwapResult { id, target_ms, result, handover: None });
@@ -1059,6 +1060,7 @@ impl TrackTask {
                     volume,
                     curve,
                     &context.audio,
+                    context.youtube.auth(),
                 )
                 .await
             }
@@ -1209,6 +1211,7 @@ impl TrackTask {
             position,
             self.volume,
             &self.context.audio,
+            self.context.youtube.auth(),
             stream.as_ref(),
         )
         .await?;
@@ -1354,6 +1357,7 @@ async fn spawn_pipeline(
     seek_ms: u64,
     volume: u64,
     config: &AudioConfig,
+    auth: &Arc<crate::ytstream::YtAuth>,
     mode: StreamMode,
     stream: Option<&StreamSpec>,
 ) -> Result<Pipeline, String> {
@@ -1376,6 +1380,7 @@ async fn spawn_pipeline(
         let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(32);
         let (tx, events) = mpsc::channel(32);
         tokio::spawn(crate::ytstream::feed_opus(
+            auth.clone(),
             video_id,
             frame_tx,
             feed_error.clone(),
@@ -1487,7 +1492,7 @@ async fn spawn_pipeline(
             let video_id = youtube_video_id(track, &source)
                 .ok_or("could not work out the YouTube video id")?;
             let stdin = child.stdin.take().ok_or("ffmpeg did not provide stdin")?;
-            tokio::spawn(crate::ytstream::feed(video_id, stdin, feed_error.clone()));
+            tokio::spawn(crate::ytstream::feed(auth.clone(), video_id, stdin, feed_error.clone()));
         }
         StreamMode::YtdlpPipe => {
             let mut download = Command::new(&config.ytdlp_path);
@@ -1556,6 +1561,7 @@ async fn start_pipeline(
     seek_ms: u64,
     volume: u64,
     config: &AudioConfig,
+    auth: &Arc<crate::ytstream::YtAuth>,
     stream: Option<&StreamSpec>,
 ) -> Result<Pipeline, String> {
     let source = track.uri.clone().filter(|uri| !uri.is_empty()).unwrap_or_default();
@@ -1575,7 +1581,7 @@ async fn start_pipeline(
     };
     let mut failures: Vec<String> = Vec::new();
     for (index, mode) in modes.iter().enumerate() {
-        let mut pipeline = spawn_pipeline(track, seek_ms, volume, config, *mode, stream).await?;
+        let mut pipeline = spawn_pipeline(track, seek_ms, volume, config, auth, *mode, stream).await?;
         let wait = Duration::from_secs(config.start_timeout_seconds.max(1));
         let failure = match timeout(wait, pipeline.events.recv()).await {
             Ok(Some(AudioEvent::Frame(frame))) => {

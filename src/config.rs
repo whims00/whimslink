@@ -45,6 +45,9 @@ pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub password: String,
+    /// Host/IP printed in the startup links instead of the machine's own
+    /// (often private/container) address. Empty = auto-detect.
+    pub public_host: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -75,6 +78,22 @@ impl Default for ToggleConfig {
 #[serde(default)]
 pub struct YoutubeConfig {
     pub enabled: bool,
+    /// OAuth refresh tokens (`1//...`) for the TVHTML5 client, as granted by
+    /// `whimslink get-oauth-token tv`. Multiple tokens rotate on failure.
+    #[serde(alias = "tvRefreshTokens")]
+    pub tv_refresh_tokens: Vec<String>,
+    /// OAuth refresh tokens for the AndroidVR_OAUTH client, as granted by
+    /// `whimslink get-oauth-token android-vr`. Separate from the TV tokens:
+    /// a refresh token only works with the OAuth client that issued it.
+    #[serde(alias = "androidVrRefreshTokens")]
+    pub android_vr_refresh_tokens: Vec<String>,
+    /// Path to a Netscape-format `cookies.txt` exported from a logged-in
+    /// YouTube session. Sent as a `Cookie` header on player requests.
+    #[serde(alias = "cookieFile")]
+    pub cookie_file: String,
+    /// Raw `Cookie` header value, as an alternative to `cookie_file`
+    /// (environment-only is fine: `WHIMSLINK_YOUTUBE_COOKIES`).
+    pub cookies: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -193,12 +212,19 @@ pub struct LoggingConfig {
             host: "0.0.0.0".into(),
             port: 2333,
             password: DEFAULT_PASSWORD.into(),
+            public_host: String::new(),
         }
     }
 }
 impl Default for YoutubeConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            tv_refresh_tokens: Vec::new(),
+            android_vr_refresh_tokens: Vec::new(),
+            cookie_file: String::new(),
+            cookies: String::new(),
+        }
     }
 }
 impl Default for SpotifyConfig {
@@ -337,6 +363,9 @@ impl Config {
                 .parse()
                 .map_err(|_| format!("WHIMSLINK_PORT is not a valid port: {v}"))?;
         }
+        if let Some(v) = env("WHIMSLINK_PUBLIC_HOST") {
+            self.server.public_host = v;
+        }
         if let Some(v) = env("WHIMSLINK_PASSWORD") {
             self.server.password = v;
         }
@@ -361,6 +390,32 @@ impl Config {
         }
         if let Some(v) = env("WHIMSLINK_LOG") {
             self.logging.level = v;
+        }
+        if let Some(v) = env_any(&[
+            "WHIMSLINK_YOUTUBE_TV_REFRESH_TOKEN",
+            "WHIMSLINK_YOUTUBE_TV_REFRESH_TOKENS",
+        ]) {
+            self.sources.youtube.tv_refresh_tokens = v
+                .split(',')
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect();
+        }
+        if let Some(v) = env_any(&[
+            "WHIMSLINK_YOUTUBE_ANDROID_VR_REFRESH_TOKEN",
+            "WHIMSLINK_YOUTUBE_ANDROID_VR_REFRESH_TOKENS",
+        ]) {
+            self.sources.youtube.android_vr_refresh_tokens = v
+                .split(',')
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect();
+        }
+        if let Some(v) = env("WHIMSLINK_YOUTUBE_COOKIE_FILE") {
+            self.sources.youtube.cookie_file = v;
+        }
+        if let Some(v) = env("WHIMSLINK_YOUTUBE_COOKIES") {
+            self.sources.youtube.cookies = v;
         }
         if let Some(v) = env("WHIMSLINK_RESOLVE_MODE") {
             self.resolve.mode = ResolveMode::parse(&v).ok_or_else(|| {

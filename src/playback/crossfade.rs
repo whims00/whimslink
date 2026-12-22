@@ -197,7 +197,11 @@ pub struct Leg<'a> {
     pub stream: Option<&'a StreamSpec>,
 }
 
-pub async fn spawn_decoder(leg: &Leg<'_>, config: &AudioConfig) -> Result<Decoder, String> {
+pub async fn spawn_decoder(
+    leg: &Leg<'_>,
+    config: &AudioConfig,
+    auth: &Arc<crate::ytstream::YtAuth>,
+) -> Result<Decoder, String> {
     let source = leg.track.uri.clone().filter(|uri| !uri.is_empty()).unwrap_or_default();
     let youtube = leg.stream.is_none() && is_youtube(leg.track, &source);
     let input = leg.stream.map(|spec| spec.url.clone()).unwrap_or_else(|| source.clone());
@@ -238,7 +242,7 @@ pub async fn spawn_decoder(leg: &Leg<'_>, config: &AudioConfig) -> Result<Decode
     if youtube {
         let video_id = youtube_video_id(leg.track, &source).ok_or("could not work out the YouTube video id")?;
         let stdin = child.stdin.take().ok_or("ffmpeg did not provide stdin")?;
-        tokio::spawn(crate::ytstream::feed(video_id, stdin, feed_error.clone()));
+        tokio::spawn(crate::ytstream::feed(auth.clone(), video_id, stdin, feed_error.clone()));
     }
     let stdout = child.stdout.take().ok_or("ffmpeg did not provide stdout")?;
     Ok(Decoder { _child: child, stdout, feed_error })
@@ -314,9 +318,10 @@ pub(super) async fn build_pipeline(
     volume: u64,
     curve: FadeCurve,
     config: &AudioConfig,
+    auth: &Arc<crate::ytstream::YtAuth>,
 ) -> Result<Pipeline, String> {
-    let mut decoder_out = spawn_decoder(&outgoing, config).await?;
-    let mut decoder_in = spawn_decoder(&incoming, config).await?;
+    let mut decoder_out = spawn_decoder(&outgoing, config, auth).await?;
+    let mut decoder_in = spawn_decoder(&incoming, config, auth).await?;
     let mut encoder = spawn_encoder(config)?;
     let mut stdin = encoder.stdin.take().ok_or("ffmpeg did not provide stdin")?;
     let stdout = encoder.stdout.take().ok_or("ffmpeg did not provide stdout")?;
@@ -496,8 +501,8 @@ mod tests {
         let new = tone_file("new", 880, 4);
         // The old track's last second is blended with the new track's first.
         let plan = Plan { start_ms: 3_000, duration_ms: 1_000 };
-        let mut decoder_old = spawn_decoder(&Leg { track: &old, seek_ms: plan.start_ms, stream: None }, &config).await.unwrap();
-        let mut decoder_new = spawn_decoder(&Leg { track: &new, seek_ms: 0, stream: None }, &config).await.unwrap();
+        let mut decoder_old = spawn_decoder(&Leg { track: &old, seek_ms: plan.start_ms, stream: None }, &config, &std::sync::Arc::new(crate::ytstream::YtAuth::default())).await.unwrap();
+        let mut decoder_new = spawn_decoder(&Leg { track: &new, seek_ms: 0, stream: None }, &config, &std::sync::Arc::new(crate::ytstream::YtAuth::default())).await.unwrap();
         let mut pcm: Vec<u8> = Vec::new();
         mix_streams(&mut decoder_old, &mut decoder_new, plan.frames(), FadeCurve::Sinusoidal, 1.0, &mut pcm)
             .await
@@ -533,6 +538,7 @@ mod tests {
             100,
             FadeCurve::Sinusoidal,
             &config,
+            &std::sync::Arc::new(crate::ytstream::YtAuth::default()),
         )
         .await
         .expect("pipeline");
@@ -566,6 +572,7 @@ mod tests {
             100,
             FadeCurve::Linear,
             &config,
+            &std::sync::Arc::new(crate::ytstream::YtAuth::default()),
         )
         .await;
         // The old track still has audio, so the stream starts, but the next
