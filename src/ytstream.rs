@@ -437,7 +437,7 @@ impl YtAuth {
             if let Err(error) = auto_login(&auth).await {
                 warn!(
                     tag = "auth",
-                    "YouTube sign-in did not complete: {error}. A new link and code will be shown when a track is played again."
+                    "YouTube sign-in did NOT complete: {error}. A new link and code will appear the next time a track is played."
                 );
             }
             auth.login_running.store(false, Ordering::Release);
@@ -1263,16 +1263,26 @@ async fn auto_login(auth: &Arc<YtAuth>) -> Result<(), String> {
     let http = http_client()?;
     let kind = OAuthKind::AndroidVr;
     let flow = begin_device_flow(&http, kind).await?;
+    let link = flow.verification_url.as_str();
+    let code = flow.user_code.as_str();
+    let minutes = flow.expires_in.div_ceil(60);
+    warn!(tag = "auth", "============================================================");
     warn!(
         tag = "auth",
-        "YouTube sign-in required. Open {} and enter code {} (use a burner Google account, never your main one).",
-        flow.verification_url, flow.user_code
+        "ACTION REQUIRED: MUSIC CANNOT PLAY YET - YouTube sign-in is needed."
+    );
+    warn!(tag = "auth", "This is a one-time setup. Follow these 3 steps:");
+    warn!(tag = "auth", "STEP 1 - OPEN THIS LINK:  >>> {link} <<<");
+    warn!(tag = "auth", "STEP 2 - ENTER THIS CODE: >>> {code} <<<");
+    warn!(
+        tag = "auth",
+        "STEP 3 - Approve with a BURNER Google account (NOT your main account)."
     );
     warn!(
         tag = "auth",
-        "Waiting for approval (up to {} min); playback works as soon as it is approved.",
-        flow.expires_in.div_ceil(60)
+        "Music starts working right after approval. Waiting now (code expires in {minutes} min)..."
     );
+    warn!(tag = "auth", "============================================================");
     let token = wait_for_device_token(&http, kind, &flow).await?;
     if !auth.add_refresh_token(OAuthKind::AndroidVr, &token).await {
         return Err("Google returned an invalid refresh token".to_string());
@@ -1285,11 +1295,11 @@ async fn auto_login(auth: &Arc<YtAuth>) -> Result<(), String> {
         Ok(()) => info!(
             tag = "auth",
             ok = true,
-            "YouTube sign-in complete. Token saved to config.toml; play the track again."
+            "YouTube sign-in COMPLETE. Token saved to config.toml - play the track again now."
         ),
         Err(error) => warn!(
             tag = "auth",
-            "YouTube sign-in complete, but saving the token to config.toml failed ({error}); it works until restart."
+            "YouTube sign-in COMPLETE, but saving the token to config.toml failed ({error}); it works until restart."
         ),
     }
     Ok(())
