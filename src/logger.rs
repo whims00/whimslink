@@ -243,6 +243,23 @@ where
                 return writeln!(w);
             }
         }
+        if tag == "auth" {
+            let field = |name: &str| {
+                f.extras
+                    .iter()
+                    .find(|(field, _)| field == name)
+                    .map(|(_, value)| value.trim_matches('"'))
+            };
+            if let (Some(url), Some(code)) = (field("url"), field("code")) {
+                write!(
+                    w,
+                    " Open {} and enter code {}. Use a burner Google account, never your main one.",
+                    self.paint(&format!("1;4;{}", self.fg(CYAN_BRIGHT)), url),
+                    self.paint(&format!("1;{}", self.fg(YELLOW_BRIGHT)), code),
+                )?;
+                return writeln!(w);
+            }
+        }
         for (k, v) in &f.extras {
             write!(w, " {}", self.paint(&self.fg(GRAY), &format!("{k}={v}")))?;
         }
@@ -701,6 +718,32 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn auth_prompt_colours_the_link_and_code_without_showing_raw_fields() {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(Level::DEBUG)
+            .event_format(Pretty {
+                color: true,
+                truecolor: false,
+            })
+            .with_writer(BufferWriter(bytes.clone()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(
+                tag = "auth",
+                url = "https://www.google.com/device",
+                code = "RPC-ZLZ-CVM",
+                "YouTube sign-in required (one-time setup)."
+            );
+        });
+        let output = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("\x1b[1;4;96mhttps://www.google.com/device\x1b[0m"), "{output:?}");
+        assert!(output.contains("\x1b[1;93mRPC-ZLZ-CVM\x1b[0m"), "{output:?}");
+        assert!(!output.contains("url="), "{output:?}");
+        assert!(!output.contains("code="), "{output:?}");
     }
 
     #[test]
