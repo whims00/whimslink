@@ -89,13 +89,6 @@ impl OAuthKind {
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Tv => "TV",
-            Self::AndroidVr => "AndroidVR_OAUTH",
-        }
-    }
-
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "tv" => Some(Self::Tv),
