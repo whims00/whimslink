@@ -343,7 +343,7 @@ fn http() -> reqwest::Client {
     crate::http::client_with_agent(
         Duration::from_secs(10),
         false,
-        concat!("whimslink/", env!("CARGO_PKG_VERSION")),
+        &format!("whimslink/{}", crate::VERSION),
     )
 }
 

@@ -101,10 +101,11 @@ function formatSize(bytes) {
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${bytes} B`;
 }
-// "build-8-1" or, when the release has its own name, 'build-8-1 ("Big fixes")'.
+// Prefer the release's title (for example "WhimsLink v0.1.0 (build 15)"),
+// falling back to its tag when a release has no separate name.
 function releaseTitle(rel) {
   const name = (rel.name || "").trim();
-  return name && name !== rel.tag_name ? `${rel.tag_name} ("${name}")` : `${rel.tag_name}`;
+  return name || rel.tag_name;
 }
 // Release body as one loggable line: markdown links collapse to their text
 // (no raw URLs), headings lose their #'s, and long notes are truncated so

@@ -90,8 +90,11 @@ cargo build --release
 ```
 
 Pushing to `main` (or starting the workflow manually from the Actions tab)
-builds a GitHub release — tagged `build-<run>-<attempt>` and marked as
-*latest*, which is what `index.js` polls. Each release contains:
+builds a GitHub release — tagged `v<version>-build.<run>` (for example
+`v0.1.0-build.15`), named `WhimsLink v0.1.0 (build 15)` and marked as
+*latest*, which is what `index.js` polls. The same version is compiled into
+the binary, so `whimslink --version` and the startup log show the exact
+release that is running. Each release contains:
 
 | File | What it is |
 | --- | --- |

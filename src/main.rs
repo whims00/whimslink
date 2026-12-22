@@ -24,6 +24,13 @@ use std::{
 };
 use tracing::{debug, error, info, warn};
 
+/// Release version baked in by the release workflow (for example
+/// `0.1.0-build.15`), or the Cargo package version for local builds.
+pub const VERSION: &str = match option_env!("WHIMSLINK_BUILD_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 /// Shared by every request handler.
 pub struct AppState {
     pub config: config::Config,
@@ -208,7 +215,7 @@ async fn main() {
                 std::process::exit(ops::install_tools(&args).await);
             }
             "help" | "--help" | "-h" => {
-                println!("whimslink {}", env!("CARGO_PKG_VERSION"));
+                println!("whimslink {}", VERSION);
                 println!("Usage:");
                 println!("  whimslink                     start the Lavalink-compatible node");
                 println!("  whimslink doctor              check config, tools, port, network and auth");
@@ -220,7 +227,7 @@ async fn main() {
                 std::process::exit(0);
             }
             "--version" | "-V" => {
-                println!("whimslink {}", env!("CARGO_PKG_VERSION"));
+                println!("whimslink {}", VERSION);
                 std::process::exit(0);
             }
             _ => {}
@@ -244,7 +251,7 @@ async fn main() {
     info!(
         tag = "boot",
         "whimslink {} starting.",
-        env!("CARGO_PKG_VERSION")
+        VERSION
     );
 
     if created {

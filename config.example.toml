@@ -198,6 +198,13 @@ ytdlp_path = "yt-dlp"
 bitrate_kbps = 128
 # How long to wait for the first Opus frame before reporting a failed load.
 start_timeout_seconds = 20
+# Maximum audio pipelines (ffmpeg/yt-dlp process trees) running at once.
+# Players beyond this wait for a free slot instead of failing with
+# "Resource temporarily unavailable" once the OS process limit is hit.
+# Raise it for large nodes (and raise the OS per-user process limit to
+# match); 0 disables the limit.
+# Env: WHIMSLINK_AUDIO_MAX_CONCURRENT_STREAMS.
+max_concurrent_streams = 128
 # Extra arguments inserted before the URL passed to yt-dlp.
 ytdlp_args = []
 # Fallback chain when a source cannot resolve or stream a track. Sources are

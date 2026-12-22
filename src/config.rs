@@ -221,6 +221,11 @@ pub struct AudioConfig {
     pub bitrate_kbps: u32,
     /// How long to wait for the first Opus frame before reporting a failed load.
     pub start_timeout_seconds: u64,
+    /// Maximum number of audio pipelines (ffmpeg/yt-dlp process trees)
+    /// running at once. Excess players wait for a free slot instead of
+    /// failing to spawn processes once the OS process limit is hit.
+    /// 0 disables the limit.
+    pub max_concurrent_streams: usize,
     /// Extra arguments inserted before the URL passed to yt-dlp.
     pub ytdlp_args: Vec<String>,
 }
@@ -460,6 +465,7 @@ impl Default for AudioConfig {
             ytdlp_path: "yt-dlp".into(),
             bitrate_kbps: 128,
             start_timeout_seconds: 20,
+            max_concurrent_streams: 128,
             ytdlp_args: Vec::new(),
         }
     }
@@ -893,6 +899,10 @@ impl Config {
             self.audio.start_timeout_seconds =
                 env_u64("WHIMSLINK_AUDIO_START_TIMEOUT_SECONDS", &v)?.max(1);
         }
+        if let Some(v) = env("WHIMSLINK_AUDIO_MAX_CONCURRENT_STREAMS") {
+            self.audio.max_concurrent_streams =
+                env_u64("WHIMSLINK_AUDIO_MAX_CONCURRENT_STREAMS", &v)?.min(100_000) as usize;
+        }
         if self.logging.json {
             self.logging.format = "json".into();
         }
@@ -1065,6 +1075,16 @@ mod tests {
         let warnings = Config::validate_raw(raw);
         assert!(warnings.iter().any(|warning| warning.contains("prot")), "{warnings:?}");
         assert!(warnings.iter().any(|warning| warning.contains("Did you mean")), "{warnings:?}");
+    }
+
+    #[test]
+    fn max_concurrent_streams_is_a_known_audio_key() {
+        let raw = "[audio]\nmax_concurrent_streams = 64\n";
+        let warnings = Config::validate_raw(raw);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let parsed: Config = toml::from_str(raw).unwrap();
+        assert_eq!(parsed.audio.max_concurrent_streams, 64);
+        assert_eq!(Config::default().audio.max_concurrent_streams, 128);
     }
 
     #[test]

@@ -19,7 +19,7 @@ use std::{collections::HashMap, sync::Arc};
 use tracing::{debug, info, warn};
 
 pub async fn version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    crate::VERSION
 }
 
 pub async fn info(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -175,7 +175,7 @@ pub async fn healthz(State(state): State<Arc<AppState>>) -> Json<Value> {
     let cache_warm = tracks.entries > 0 || metadata.entries > 0 || resolved > 0;
     Json(json!({
         "status": if degraded { "degraded" } else { "ok" },
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": crate::VERSION,
         "uptimeSeconds": state.started_at.elapsed().as_secs(),
         "auth": {
             "lavalinkPasswordChanged": state.config.server.password != crate::config::DEFAULT_PASSWORD,

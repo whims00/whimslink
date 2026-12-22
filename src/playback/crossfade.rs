@@ -12,7 +12,8 @@
 // passthrough.
 
 use super::{
-    is_youtube, read_ogg_stream_async, youtube_video_id, AudioEvent, Pipeline,
+    acquire_pipeline_slot, is_youtube, read_ogg_stream_async, spawn_with_retry,
+    youtube_video_id, AudioEvent, Pipeline,
 };
 use crate::config::AudioConfig;
 use crate::sources::{common::StreamSpec, track::Track};
@@ -237,7 +238,7 @@ pub async fn spawn_decoder(
     }
     ffmpeg.args(["-vn", "-sn", "-dn", "-map", "0:a:0", "-ac", "2", "-ar", "48000", "-f", "s16le", "pipe:1"]);
 
-    let mut child = ffmpeg.spawn().map_err(|error| format!("could not start {}: {error}", config.ffmpeg_path))?;
+    let mut child = spawn_with_retry(|| ffmpeg.spawn(), &config.ffmpeg_path).await?;
     let feed_error = Arc::new(Mutex::new(String::new()));
     if youtube {
         let video_id = youtube_video_id(leg.track, &source).ok_or("could not work out the YouTube video id")?;
@@ -294,8 +295,9 @@ pub async fn mix_streams<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-fn spawn_encoder(config: &AudioConfig) -> Result<Child, String> {
-    Command::new(&config.ffmpeg_path)
+async fn spawn_encoder(config: &AudioConfig) -> Result<Child, String> {
+    let mut encoder = Command::new(&config.ffmpeg_path);
+    encoder
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -303,9 +305,8 @@ fn spawn_encoder(config: &AudioConfig) -> Result<Child, String> {
         .args(["-hide_banner", "-loglevel", "error", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"])
         .args(["-c:a", "libopus", "-b:a"])
         .arg(format!("{}k", config.bitrate_kbps.clamp(32, 512)))
-        .args(["-frame_duration", "20", "-application", "audio", "-page_duration", "20000", "-flush_packets", "1", "-f", "ogg", "pipe:1"])
-        .spawn()
-        .map_err(|error| format!("could not start {}: {error}", config.ffmpeg_path))
+        .args(["-frame_duration", "20", "-application", "audio", "-page_duration", "20000", "-flush_packets", "1", "-f", "ogg", "pipe:1"]);
+    spawn_with_retry(|| encoder.spawn(), &config.ffmpeg_path).await
 }
 
 /// Builds the blended stream: the outgoing leg decoded from the start of the
@@ -320,9 +321,10 @@ pub(super) async fn build_pipeline(
     config: &AudioConfig,
     auth: &Arc<crate::ytstream::YtAuth>,
 ) -> Result<Pipeline, String> {
+    let slot = acquire_pipeline_slot(config).await?;
     let mut decoder_out = spawn_decoder(&outgoing, config, auth).await?;
     let mut decoder_in = spawn_decoder(&incoming, config, auth).await?;
-    let mut encoder = spawn_encoder(config)?;
+    let mut encoder = spawn_encoder(config).await?;
     let mut stdin = encoder.stdin.take().ok_or("ffmpeg did not provide stdin")?;
     let stdout = encoder.stdout.take().ok_or("ffmpeg did not provide stdout")?;
 
@@ -358,6 +360,7 @@ pub(super) async fn build_pipeline(
         ytdlp: None,
         stderr: Arc::new(Mutex::new(String::new())),
         feed_error,
+        _slot: slot,
     })
 }
 

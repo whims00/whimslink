@@ -225,7 +225,7 @@ async fn check_spotify(config: &Config) -> Result<String, String> {
 /// upstream reachability, auth and panel notes. One clear fix per failure.
 pub async fn doctor() -> i32 {
     let mut failures = 0usize;
-    out(format!("WhimsLink doctor ({})", env!("CARGO_PKG_VERSION")));
+    out(format!("WhimsLink doctor ({})", crate::VERSION));
     let (config, created, warnings) = match Config::load_with_warnings() {
         Ok(result) => result,
         Err(error) => {

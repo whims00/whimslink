@@ -6,7 +6,41 @@ on:
 permissions:
   contents: write
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      name: ${{ steps.version.outputs.name }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compute release version
+        id: version
+        shell: bash
+        run: |
+          base="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ -z "$base" ]; then
+            echo "::error::Could not read the package version from Cargo.toml"
+            exit 1
+          fi
+          attempt="$GITHUB_RUN_ATTEMPT"
+          if [ "$attempt" = "1" ]; then
+            build="$GITHUB_RUN_NUMBER"
+            name="WhimsLink v${base} (build ${GITHUB_RUN_NUMBER})"
+          else
+            build="${GITHUB_RUN_NUMBER}.${attempt}"
+            name="WhimsLink v${base} (build ${GITHUB_RUN_NUMBER}, attempt ${attempt})"
+          fi
+          version="${base}-build.${build}"
+          tag="v${version}"
+          echo "Crate version: $base"
+          echo "Release version: $version"
+          echo "Release name: $name"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
   build:
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -24,6 +58,10 @@ jobs:
             target: aarch64-apple-darwin
             asset: whimslink-darwin-arm64
     runs-on: ${{ matrix.os }}
+    env:
+      # Baked into the binary via option_env! so --version, the boot log,
+      # /v4/info, /healthz and doctor all report the actual release version.
+      WHIMSLINK_BUILD_VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
       # Cargo.toml is at the repo root, but look properly instead of assuming
@@ -67,7 +105,7 @@ jobs:
           name: ${{ matrix.asset }}
           path: ${{ matrix.asset }}
   publish:
-    needs: build
+    needs: [build, version]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -82,10 +120,12 @@ jobs:
           cd dist && sha256sum whimslink-* index.js > SHA256SUMS && cat SHA256SUMS
       - uses: softprops/action-gh-release@v3
         with:
-          tag_name: build-${{ github.run_number }}-${{ github.run_attempt }}
+          # Tag is the stable identifier index.js compares against version.txt;
+          # name is the human title shown on GitHub and in the update log.
+          tag_name: ${{ needs.version.outputs.tag }}
           # Name + body are what the launcher prints as the update's
           # name/description when it finds this release.
-          name: build-${{ github.run_number }}-${{ github.run_attempt }}
+          name: ${{ needs.version.outputs.name }}
           generate_release_notes: true
           make_latest: true
           files: dist/*
