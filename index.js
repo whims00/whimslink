@@ -7,8 +7,9 @@
 //   2. runs it (config.toml and a generated password appear next to this
 //      file on first start — watch the log for the password),
 //   3. checks GitHub every WHIMSLINK_UPDATE_MINUTES (default 10) minutes,
-//      installs updates in place, and rolls back if a new version crashes
-//      immediately after updating.
+//      installs binary and launcher updates in place, and rolls back if a new
+//      binary crashes immediately after updating. Launcher (index.js) updates
+//      verify SHA-256, syntax-check, and replace this file then relaunch it.
 //
 // No dependencies and no package.json needed: only Node built-ins are used
 // (not even global fetch), so any reasonably modern Node works.
@@ -18,6 +19,7 @@
 //                               these); forwarded as WHIMSLINK_PORT/HOST
 //   WHIMSLINK_PORT, WHIMSLINK_PASSWORD, WHIMSLINK_HOST   passed to whimslink
 //   WHIMSLINK_AUTO_UPDATE=false   never download/update, just run ./bin
+//   WHIMSLINK_UPDATE_LAUNCHER=false  keep the current index.js (binary still updates)
 //   WHIMSLINK_UPDATE_MINUTES=10   update check interval
 //   WHIMSLINK_REPO=owner/repo     release repo (default whims00/whimslink)
 //   GITHUB_TOKEN                  only needed if that repo is private
@@ -28,6 +30,7 @@ const crypto = require("crypto");
 const http = require("http");
 const https = require("https");
 const { spawn } = require("child_process");
+const vm = require("vm");
 
 const REPO = process.env.WHIMSLINK_REPO || "whims00/whimslink";
 const API_BASE = (process.env.WHIMSLINK_API_BASE || "https://api.github.com").replace(/\/+$/, "");
@@ -54,6 +57,14 @@ const BIN_OLD = BIN + ".old";
 const VERSION_FILE = path.join(BIN_DIR, "version.txt");
 const PREV_FILE = path.join(BIN_DIR, "version.prev.txt");
 const BAD_FILE = path.join(BIN_DIR, "bad-version.txt");
+const LAUNCHER = __filename;
+const LAUNCHER_NEW = LAUNCHER + ".new";
+const LAUNCHER_OLD = LAUNCHER + ".old";
+// Skip in a git checkout so running `node index.js` locally never overwrites
+// uncommitted launcher changes with the latest release asset.
+const UPDATE_LAUNCHER = AUTO_UPDATE
+  && process.env.WHIMSLINK_UPDATE_LAUNCHER !== "false"
+  && !fs.existsSync(path.join(ROOT, ".git"));
 
 // Log lines match the binary's own logger (see src/logger.rs):
 //   [12:34:56] [update] › Checking for updates...
@@ -201,20 +212,30 @@ function makeExecutable(file) {
   if (!WIN) { try { fs.chmodSync(file, 0o755); } catch { /* best effort */ } }
 }
 
+function sha256(data) {
+  return crypto.createHash("sha256").update(data).digest("hex");
+}
+function checksumFor(sums, name) {
+  const line = sums.toString("utf8").split("\n").find((l) => {
+    const entry = (l.trim().split(/\s+/).pop() || "").replace(/^\*/, "");
+    return entry === name;
+  });
+  return line ? line.trim().split(/\s+/)[0].toLowerCase() : "";
+}
+function verifyChecksum(name, data, sums) {
+  if (!data.length) throw new Error(`downloaded ${name} is empty, refusing to install`);
+  const expected = checksumFor(sums, name);
+  if (!expected) throw new Error(`no checksum listed for ${name}`);
+  const actual = sha256(data);
+  if (expected !== actual) throw new Error(`checksum mismatch for ${name}, refusing to install`);
+}
+
 async function download(release) {
   const [bin, sums] = await Promise.all([
     getAsset(release, ASSET),
     getAsset(release, "SHA256SUMS"),
   ]);
-  if (!bin.length) throw new Error(`downloaded ${ASSET} is empty, refusing to install`);
-  const line = sums.toString("utf8").split("\n").find((l) => {
-    const name = (l.trim().split(/\s+/).pop() || "").replace(/^\*/, "");
-    return name === ASSET;
-  });
-  if (!line) throw new Error(`no checksum listed for ${ASSET}`);
-  const expected = line.trim().split(/\s+/)[0].toLowerCase();
-  const actual = crypto.createHash("sha256").update(bin).digest("hex");
-  if (expected !== actual) throw new Error("checksum mismatch, refusing to install");
+  verifyChecksum(ASSET, bin, sums);
   updateLog.ok(`Download complete: ${ASSET} (${formatSize(bin.length)}, SHA-256 verified).`);
   fs.mkdirSync(BIN_DIR, { recursive: true });
   fs.writeFileSync(BIN_NEW, bin);
@@ -249,6 +270,42 @@ function rollback() {
   fs.writeFileSync(VERSION_FILE, read(PREV_FILE));
 }
 
+// ---- launcher (index.js) self-update ----
+function localLauncherHash() {
+  try { return sha256(fs.readFileSync(LAUNCHER)); } catch { return ""; }
+}
+function verifyLauncherSyntax(source) {
+  try {
+    new vm.Script(source, { filename: "index.js" });
+  } catch (error) {
+    throw new Error(`downloaded index.js has a syntax error (${error.message}), refusing to install`);
+  }
+}
+async function updateLauncherIfNeeded(release, sums, title) {
+  if (!UPDATE_LAUNCHER) return false;
+  if (!(release.assets || []).some((asset) => asset.name === "index.js")) return false;
+  const expected = checksumFor(sums, "index.js");
+  const local = localLauncherHash();
+  if (!expected || !local || expected === local) return false;
+  updateLog.info(`Launcher update found in ${title}; downloading index.js...`);
+  const source = await getAsset(release, "index.js");
+  verifyChecksum("index.js", source, sums);
+  verifyLauncherSyntax(source.toString("utf8"));
+  fs.writeFileSync(LAUNCHER_NEW, source);
+  try {
+    if (fs.existsSync(LAUNCHER)) replaceFile(LAUNCHER, LAUNCHER_OLD);
+    replaceFile(LAUNCHER_NEW, LAUNCHER);
+  } catch (error) {
+    if (!fs.existsSync(LAUNCHER) && fs.existsSync(LAUNCHER_OLD)) {
+      try { fs.renameSync(LAUNCHER_OLD, LAUNCHER); } catch { /* best effort */ }
+    }
+    throw error;
+  }
+  try { fs.unlinkSync(LAUNCHER_OLD); } catch { /* best effort */ }
+  updateLog.ok(`Launcher updated: ${title} (index.js, SHA-256 verified).`);
+  return true;
+}
+
 // ---- process supervision ----
 let child = null;
 let startedAt = 0;
@@ -256,6 +313,32 @@ let stopping = false;
 let updating = false;
 let freshlyUpdated = false;
 let restartDelay = 1000;
+let updateTimer = null;
+let relaunchChild = null;
+let relaunching = false;
+
+// After replacing index.js on disk, run the new launcher as a child and mirror
+// its lifetime. Keeping this process alive avoids relying on the host to
+// restart the startup command (panels often just mark the server offline) and
+// avoids two launchers running at once.
+function relaunchLauncher(reason) {
+  if (relaunching) return;
+  relaunching = true;
+  if (updateTimer) { clearInterval(updateTimer); updateTimer = null; }
+  updateLog.info(`Restarting launcher (${reason})...`);
+  relaunchChild = spawn(process.execPath, [LAUNCHER, ...process.argv.slice(2)], {
+    cwd: ROOT,
+    stdio: "inherit",
+    env: process.env,
+  });
+  relaunchChild.on("error", (error) => {
+    launcherLog.error(`Failed to restart launcher: ${error.message}`);
+    process.exit(1);
+  });
+  relaunchChild.on("exit", (code, signal) => {
+    process.exit(code !== null && code !== undefined ? code : signal ? 1 : 0);
+  });
+}
 
 // Generic Node hosts inject PORT/HOST; whimslink reads WHIMSLINK_PORT/HOST.
 function childEnv() {
@@ -340,14 +423,40 @@ async function checkForUpdate(initial) {
     if (!tag) throw new Error("latest release has no tag");
     const title = releaseTitle(rel);
     const published = rel.published_at ? `, published ${String(rel.published_at).slice(0, 10)}` : "";
-    if (tag === current) {
-      updateLog.info(`No new version available — already up to date (${title}${published}).`);
+    const binaryChanged = tag !== current;
+
+    let launcherChanged = false;
+    if (UPDATE_LAUNCHER) {
+      try {
+        const sums = await getAsset(rel, "SHA256SUMS");
+        launcherChanged = await updateLauncherIfNeeded(rel, sums, title);
+      } catch (e) {
+        // A broken/absent launcher asset must not stop the node binary from
+        // updating or starting.
+        updateLog.warn(`Launcher update skipped: ${e.message}`);
+        try { fs.unlinkSync(LAUNCHER_NEW); } catch { /* nothing written */ }
+      }
+    }
+
+    if (!binaryChanged) {
+      if (!launcherChanged) {
+        updateLog.info(`No new version available — already up to date (${title}${published}).`);
+        return;
+      }
+      updating = true;
+      await stopChild();
+      relaunchLauncher(`updated to ${title}`);
       return;
     }
     if (tag === read(BAD_FILE)) {
       updateLog.warn(
         `Latest release ${title} crashed right after updating previously and is marked bad; skipping it.`
       );
+      if (launcherChanged) {
+        updating = true;
+        await stopChild();
+        relaunchLauncher(`updated to ${title}`);
+      }
       return;
     }
     updateRule();
@@ -371,6 +480,12 @@ async function checkForUpdate(initial) {
       initial ? `Installed ${title}.` : `Update installed: ${title} — restarting whimslink...`
     );
     updateRule();
+    if (launcherChanged) {
+      updating = true;
+      await stopChild();
+      relaunchLauncher(`installed ${title}`);
+      return;
+    }
     if (!initial) {
       updating = false;
       start();
@@ -381,7 +496,7 @@ async function checkForUpdate(initial) {
     try { fs.unlinkSync(BIN_NEW); } catch { /* nothing downloaded */ }
     if (updating) {
       updating = false;
-      if (!child && !stopping) start();
+      if (!child && !stopping && !relaunching) start();
     }
   } finally {
     busy = false;
@@ -390,6 +505,10 @@ async function checkForUpdate(initial) {
 
 for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   process.on(sig, async () => {
+    if (relaunchChild) {
+      try { relaunchChild.kill(sig); } catch { /* already gone */ }
+      return;
+    }
     if (stopping) return;
     stopping = true;
     launcherLog.info(`Received ${sig}; stopping whimslink...`);
@@ -424,6 +543,9 @@ for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
       updateLog.warn(`Retrying download in 5s (attempt ${attempt + 1}/5)...`);
       await sleep(5000);
     }
+    // The launcher replaced itself during the initial check and already
+    // handed off to the new process (which will start the binary).
+    if (relaunching) return;
   }
   if (!AUTO_UPDATE) {
     updateLog.info(
@@ -437,6 +559,6 @@ for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
         ? `Checking for updates every ${CHECK_MS / 60000} minute(s).`
         : `Checking for updates every ${CHECK_MS / 1000} second(s).`
     );
-    setInterval(() => checkForUpdate(false), CHECK_MS);
+    updateTimer = setInterval(() => checkForUpdate(false), CHECK_MS);
   }
 })();

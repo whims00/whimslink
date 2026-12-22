@@ -27,6 +27,18 @@ That's the whole install:
    one is restored automatically. Set `WHIMSLINK_AUTO_UPDATE=false` to
    disable this and pin whatever is in `./bin`.
 
+`index.js` updates itself too: when a release includes a newer `index.js`, it
+verifies the SHA-256 checksum and syntax, replaces the launcher file, and
+relaunches itself (keeping the same process/panel lifetime and signals). Set
+`WHIMSLINK_UPDATE_LAUNCHER=false` to update only the binary. Launcher
+self-update is skipped when running from a git checkout so local development
+isn't overwritten.
+
+> **Upgrading from an older launcher (e.g. `v0.1.0-build.16`):** versions from
+> before launcher self-update don't know how to replace themselves. Copy the
+> current `index.js` over the one on the server once; from then on launcher
+> updates are automatic.
+
 `index.js` has no dependencies (no `npm install`, not even `package.json`),
 so it works in a bare Node server/panel with `index.js` as the entrypoint.
 
@@ -37,6 +49,7 @@ so it works in a bare Node server/panel with `index.js` as the entrypoint.
 | `PORT` / `HOST` | Bound address; generic hosts inject these (also honoured by the binary directly) |
 | `WHIMSLINK_PORT`, `WHIMSLINK_HOST`, `WHIMSLINK_PASSWORD` | Override `config.toml` |
 | `WHIMSLINK_AUTO_UPDATE=false` | Don't download or update; just run `./bin/whimslink` |
+| `WHIMSLINK_UPDATE_LAUNCHER=false` | Keep the current `index.js` (binary updates still run) |
 | `WHIMSLINK_UPDATE_MINUTES` | Update check interval (default `10`) |
 | `WHIMSLINK_REPO` | Release repo to track (default `whims00/whimslink`) |
 | `GITHUB_TOKEN` | Only needed if the release repo is private |

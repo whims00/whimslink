@@ -147,7 +147,7 @@ impl Pretty {
                 out.push_str(&self.link(
                     url,
                     url,
-                    &format!("1;4;{}", self.fg(CYAN_BRIGHT)),
+                    &format!("1;{}", self.fg(CYAN_BRIGHT)),
                 ));
             } else {
                 out.push_str(url);
@@ -316,7 +316,7 @@ where
                         self.link(
                             url,
                             url,
-                            &format!("1;4;{}", self.fg(CYAN_BRIGHT))
+                            &format!("1;{}", self.fg(CYAN_BRIGHT))
                         )
                     )?;
                 }
@@ -830,7 +830,7 @@ mod tests {
         let output = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
         assert!(output.contains("Open this link: "), "{output:?}");
         assert!(output.contains("\x1b]8;;https://www.google.com/device\x1b"), "{output:?}");
-        assert!(output.contains("\x1b[1;4;96mhttps://www.google.com/device\x1b[0m"), "{output:?}");
+        assert!(output.contains("\x1b[1;96mhttps://www.google.com/device\x1b[0m"), "{output:?}");
         assert!(output.contains("Enter this code: "), "{output:?}");
         // Code is also copied to the clipboard via OSC 52 (RPC-ZLZ-CVM in base64).
         assert!(output.contains("\x1b]52;c;UlBDLVpMWi1DVk0=\x07"), "{output:?}");
@@ -864,7 +864,7 @@ mod tests {
         );
         // Punctuation after the URL stays outside the link.
         assert!(
-            output.contains("\x1b[1;4;96mhttp://127.0.0.1:2333/\x1b[0m\x1b]8;;\x1b\\."),
+            output.contains("\x1b[1;96mhttp://127.0.0.1:2333/\x1b[0m\x1b]8;;\x1b\\."),
             "{output:?}"
         );
     }
