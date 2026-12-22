@@ -330,6 +330,48 @@ fn env_u64(name: &str, value: &str) -> Result<u64, String> {
         .map_err(|_| format!("{name} must be a whole number, got {value:?}."))
 }
 
+
+/// Adds a YouTube OAuth refresh token to `config.toml` under
+/// `[sources.youtube]`, preserving the rest of the file, and saves it. The
+/// in-memory server keeps working even when this fails (read-only config).
+pub fn save_youtube_refresh_token(field: &str, token: &str) -> Result<(), String> {
+    let raw = match fs::read_to_string(CONFIG_PATH) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => EXAMPLE.to_string(),
+        Err(error) => return Err(format!("could not read {CONFIG_PATH}: {error}")),
+    };
+    let updated = add_youtube_refresh_token(&raw, field, token)?;
+    fs::write(CONFIG_PATH, updated).map_err(|error| format!("could not write {CONFIG_PATH}: {error}"))
+}
+
+fn add_youtube_refresh_token(raw: &str, field: &str, token: &str) -> Result<String, String> {
+    let token = token.trim();
+    if !token.starts_with("1//") {
+        return Err("not a Google refresh token".to_string());
+    }
+    let mut doc = raw
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|error| format!("{CONFIG_PATH} is invalid: {error}"))?;
+    let sources = doc.entry("sources").or_insert(toml_edit::table());
+    let sources = sources
+        .as_table_mut()
+        .ok_or_else(|| format!("[sources] in {CONFIG_PATH} is not a table"))?;
+    let youtube = sources.entry("youtube").or_insert(toml_edit::table());
+    let youtube = youtube
+        .as_table_mut()
+        .ok_or_else(|| format!("[sources.youtube] in {CONFIG_PATH} is not a table"))?;
+    let item = youtube
+        .entry(field)
+        .or_insert(toml_edit::value(toml_edit::Array::new()));
+    let array = item
+        .as_array_mut()
+        .ok_or_else(|| format!("{field} in {CONFIG_PATH} is not an array"))?;
+    if !array.iter().any(|value| value.as_str() == Some(token)) {
+        array.push(token);
+    }
+    Ok(doc.to_string())
+}
+
 impl Config {
     /// Loads config.toml (creating it from the example if missing), then applies env overrides.
     /// Returns the config and whether we had to create the file. Logging is not up yet, so main prints the notice.
@@ -477,5 +519,25 @@ impl Config {
                 env_u64("WHIMSLINK_AUDIO_START_TIMEOUT_SECONDS", &v)?.max(1);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_token_is_added_without_losing_the_rest_of_the_config() {
+        let raw = "# keep me\n[sources.youtube]\nenabled = true\nandroid_vr_refresh_tokens = []\n\n[logging]\nlevel = \"info\"\n";
+        let updated = add_youtube_refresh_token(raw, "android_vr_refresh_tokens", "1//abc").unwrap();
+        assert!(updated.contains("# keep me"));
+        assert!(updated.contains("[logging]"));
+        assert!(updated.contains("\"1//abc\""), "{updated}");
+        let parsed: Config = toml::from_str(&updated).unwrap();
+        assert_eq!(parsed.sources.youtube.android_vr_refresh_tokens, vec!["1//abc"]);
+
+        let again = add_youtube_refresh_token(&updated, "android_vr_refresh_tokens", "1//abc").unwrap();
+        assert_eq!(again.matches("1//abc").count(), 1);
+        assert!(add_youtube_refresh_token(raw, "android_vr_refresh_tokens", "nope").is_err());
     }
 }
