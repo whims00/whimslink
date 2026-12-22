@@ -1311,7 +1311,9 @@ async fn auto_login(auth: &Arc<YtAuth>) -> Result<(), String> {
         expires_at: Instant::now() + Duration::from_secs(flow.expires_in),
     }));
     warn!(tag = "auth", "YouTube sign-in required (one-time setup).");
-    info!(tag = "auth", url = link, "Open this link:");
+    // Use the prefilled URL so the plain clickable link in the log already
+    // carries the code (works in panels and terminals that ignore OSC 8).
+    info!(tag = "auth", url = code_url.as_str(), "Open this link:");
     info!(
         tag = "auth",
         code = code,

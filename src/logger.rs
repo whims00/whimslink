@@ -286,6 +286,14 @@ where
                             &format!("1;{}", self.fg(YELLOW_BRIGHT))
                         )
                     )?;
+                    if self.color {
+                        // Best effort: put the code on the clipboard straight
+                        // from the log line (OSC 52) in terminals that
+                        // support it. Unsupported terminals ignore it safely.
+                        use base64::Engine as _;
+                        let encoded = base64::engine::general_purpose::STANDARD.encode(code);
+                        write!(w, "\x1b]52;c;{encoded}\x07")?;
+                    }
                 }
                 return writeln!(w);
             }
@@ -765,7 +773,7 @@ mod tests {
             tracing::warn!(tag = "auth", "YouTube sign-in required (one-time setup).");
             tracing::info!(
                 tag = "auth",
-                url = "https://www.google.com/device",
+                url = "https://www.google.com/device?user_code=RPC-ZLZ-CVM",
                 "Open this link:"
             );
             tracing::info!(
@@ -777,10 +785,11 @@ mod tests {
         });
         let output = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
         assert!(output.contains("Open this link: "), "{output:?}");
-        assert!(output.contains("\x1b]8;;https://www.google.com/device\x1b"), "{output:?}");
-        assert!(output.contains("\x1b[1;4;96mhttps://www.google.com/device\x1b[0m"), "{output:?}");
-        assert!(output.contains("Enter this code: "), "{output:?}");
         assert!(output.contains("\x1b]8;;https://www.google.com/device?user_code=RPC-ZLZ-CVM\x1b"), "{output:?}");
+        assert!(output.contains("\x1b[1;4;96mhttps://www.google.com/device?user_code=RPC-ZLZ-CVM\x1b[0m"), "{output:?}");
+        assert!(output.contains("Enter this code: "), "{output:?}");
+        // Code is also copied to the clipboard via OSC 52 (RPC-ZLZ-CVM in base64).
+        assert!(output.contains("\x1b]52;c;UlBDLVpMWi1DVk0=\x07"), "{output:?}");
         assert!(output.contains("\x1b[1;93mRPC-ZLZ-CVM\x1b[0m"), "{output:?}");
         assert!(!output.contains("url="), "{output:?}");
         assert!(!output.contains(" code="), "{output:?}");
