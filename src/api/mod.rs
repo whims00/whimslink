@@ -21,7 +21,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v4/info", get(rest::info))
         .route("/v4/stats", get(rest::stats))
         .route("/v4/websocket", get(ws::handler))
-        .route("/v4/loadtracks", get(rest::load_tracks))
+        .route("/v4/loadtracks", get(rest::load_tracks).post(rest::load_tracks_post))
+        .route("/v4/loadstream", get(rest::load_stream).post(rest::load_stream_post))
+        .route("/healthz", get(rest::healthz))
+        .route("/metrics", get(rest::metrics))
         .route(
             "/v4/sessions/:session_id/players/:guild_id/sponsorblock",
             get(rest::get_sponsorblock)
@@ -44,16 +47,20 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v4/encodetracks", post(rest::encode_tracks))
         .route(
             "/v4/sessions/:session_id",
-            get(rest::get_session).patch(rest::update_session),
+            get(rest::get_session)
+                .patch(rest::update_session)
+                .put(rest::update_session),
         )
         .route("/v4/sessions/:session_id/players", get(rest::get_players))
         .route(
             "/v4/sessions/:session_id/players/:guild_id",
             get(rest::get_player)
                 .patch(rest::update_player)
+                .put(rest::update_player)
                 .delete(rest::destroy_player),
         )
-        // every route above needs the password
+        // Rate limiting wraps auth so unauthenticated bursts are also limited.
+        .layer(middleware::from_fn_with_state(state.clone(), crate::rate_limit::middleware))
         .layer(middleware::from_fn_with_state(state.clone(), auth))
         .with_state(state)
 }
@@ -79,7 +86,7 @@ async fn auth(
 }
 
 fn is_public_dashboard_route(method: &Method, path: &str) -> bool {
-    *method == Method::GET && matches!(path, "/" | "/dashboard")
+    *method == Method::GET && matches!(path, "/" | "/dashboard" | "/healthz" | "/metrics")
 }
 
 /// Compares without bailing out at the first wrong byte, so response time does not leak the password.
@@ -99,6 +106,8 @@ mod tests {
     fn only_the_static_dashboard_pages_skip_authentication() {
         assert!(is_public_dashboard_route(&Method::GET, "/"));
         assert!(is_public_dashboard_route(&Method::GET, "/dashboard"));
+        assert!(is_public_dashboard_route(&Method::GET, "/healthz"));
+        assert!(is_public_dashboard_route(&Method::GET, "/metrics"));
         assert!(!is_public_dashboard_route(&Method::GET, "/v4/stats"));
         assert!(!is_public_dashboard_route(&Method::POST, "/dashboard"));
     }

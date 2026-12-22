@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tracing::{debug, warn};
@@ -339,15 +339,12 @@ impl SponsorBlock {
     }
 }
 
-fn http() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .user_agent(concat!("whimslink/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .unwrap_or_default()
-    })
+fn http() -> reqwest::Client {
+    crate::http::client_with_agent(
+        Duration::from_secs(10),
+        false,
+        concat!("whimslink/", env!("CARGO_PKG_VERSION")),
+    )
 }
 
 /// The first four hex characters of the SHA-256 of the video id. Querying by

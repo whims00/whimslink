@@ -7,23 +7,14 @@
 use super::track::Track;
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::{sync::OnceLock, time::Duration};
+use std::time::Duration;
 
 pub const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 /// HTTP/1.1 only, like NodeLink's `http1makeRequest`. These CDNs and APIs
 /// are happier with it.
-pub fn http() -> &'static Client {
-    static CLIENT: OnceLock<Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        Client::builder()
-            .http1_only()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(20))
-            .user_agent(BROWSER_UA)
-            .build()
-            .unwrap_or_default()
-    })
+pub fn http() -> Client {
+    crate::http::client_with_agent(Duration::from_secs(20), true, BROWSER_UA)
 }
 
 /// How many results a search or collection returns when the client sets no limit.

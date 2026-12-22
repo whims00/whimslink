@@ -1724,29 +1724,11 @@ async fn read_exact_or_eof_async<R: AsyncReadExt + Unpin>(
 /// Best-effort startup diagnostics. Missing tools are not fatal because the
 /// metadata/search API still works without them.
 pub async fn check_tools(config: &AudioConfig) -> Vec<String> {
-    let mut warnings = Vec::new();
-    for (name, path, arg) in [
-        ("ffmpeg", config.ffmpeg_path.as_str(), "-version"),
-        ("yt-dlp", config.ytdlp_path.as_str(), "--version"),
-    ] {
-        match timeout(
-            Duration::from_secs(3),
-            Command::new(path)
-                .arg(arg)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status(),
-        )
+    crate::tools::check_tools(config, false)
         .await
-        {
-            Ok(Ok(status)) if status.success() => {}
-            _ => warnings.push(format!(
-                "{name} was not found at {path:?}; YouTube audio playback will fail until it is installed."
-            )),
-        }
-    }
-    warnings
+        .into_iter()
+        .filter_map(|check| check.warning())
+        .collect()
 }
 
 #[cfg(test)]
@@ -1915,22 +1897,59 @@ mod tests {
 /// Audiomack, or the track itself.
 async fn prepare_source(context: &PlaybackContext, track: &Track) -> Result<(Track, Option<StreamSpec>), String> {
     if needs_audio_resolution(track) {
-        let resolved = context.youtube.resolve_spotify_track(track).await?;
-        return Ok(((*resolved).clone(), None));
+        match context.youtube.resolve_spotify_track(track).await {
+            Ok(resolved) => return Ok(((*resolved).clone(), None)),
+            Err(primary) => {
+                if let Some(result) = context.sources.fallback_stream(track, "youtube").await {
+                    match result {
+                        Ok((fallback_track, spec)) => return Ok((fallback_track, Some(spec))),
+                        Err(error) => {
+                            warn!(
+                                tag = "player",
+                                "Fallback chain failed for \"{}\" after YouTube error: {error}",
+                                track.title
+                            );
+                            return Err(format!("{primary}; fallback failed: {error}"));
+                        }
+                    }
+                }
+                return Err(primary);
+            }
+        }
     }
     match context.sources.stream(track).await {
         Some(Ok(spec)) => Ok((track.clone(), Some(spec))),
-        Some(Err(error)) if track.source_name == "audiomack" => {
-            // NodeLink falls back to another source when Audiomack will
-            // not hand out a stream. Do the same with the YouTube match.
-            warn!(
-                tag = "player",
-                "Audiomack gave no stream ({error}). Looking for the song on YouTube."
-            );
-            let resolved = context.youtube.resolve_spotify_track(track).await?;
-            Ok(((*resolved).clone(), None))
+        Some(Err(error)) => {
+            if let Some(result) = context
+                .sources
+                .fallback_stream(track, &track.source_name)
+                .await
+            {
+                match result {
+                    Ok((fallback_track, spec)) => return Ok((fallback_track, Some(spec))),
+                    Err(fallback_error) => {
+                        warn!(
+                            tag = "player",
+                            "{} gave no stream ({error}); fallback chain failed: {fallback_error}",
+                            track.source_name
+                        );
+                    }
+                }
+            }
+            // NodeLink falls back to another source when Audiomack will not
+            // hand out a stream; keep that behavior even with fallback disabled.
+            if track.source_name == "audiomack" || context.sources.fallback_enabled() {
+                warn!(
+                    tag = "player",
+                    "{} gave no stream ({error}). Looking for the song on YouTube.",
+                    track.source_name
+                );
+                if let Ok(resolved) = context.youtube.resolve_spotify_track(track).await {
+                    return Ok(((*resolved).clone(), None));
+                }
+            }
+            Err(error)
         }
-        Some(Err(error)) => Err(error),
         None => Ok((track.clone(), None)),
     }
 }

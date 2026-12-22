@@ -240,27 +240,47 @@ pub fn advertised_hosts(
 /// is private and useless to anyone connecting from outside. Never blocks
 /// startup for long and never fails startup: `None` just means "unknown".
 pub async fn public_ip() -> Option<IpAddr> {
-    let client = Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .ok()?;
+    public_ip_cached(false).await
+}
+
+/// Same as `public_ip`, optionally bypassing the cache (used by `doctor`).
+pub async fn public_ip_cached(refresh: bool) -> Option<IpAddr> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(Option<IpAddr>, Instant)>>> =
+        std::sync::OnceLock::new();
+    let ttl = std::env::var("WHIMSLINK_PUBLIC_IP_TTL_SECONDS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(3600);
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if !refresh {
+        if let Some((ip, at)) = *cache.lock().unwrap_or_else(|e| e.into_inner()) {
+            if at.elapsed() < Duration::from_secs(ttl.max(1)) {
+                return ip;
+            }
+        }
+    }
+    let client = crate::http::client(Duration::from_secs(2), false);
+    let mut found = None;
     // Cloudflare's trace endpoint replies with `ip=<addr>` among other lines.
     if let Ok(resp) = client.get("https://www.cloudflare.com/cdn-cgi/trace").send().await {
         if resp.status().is_success() {
             if let Ok(body) = resp.text().await {
-                if let Some(ip) = parse_cloudflare_trace_ip(&body) {
-                    return Some(ip);
+                found = parse_cloudflare_trace_ip(&body);
+            }
+        }
+    }
+    if found.is_none() {
+        // Fallback echo service (IPv4 only, plain-text reply).
+        if let Ok(resp) = client.get("https://api.ipify.org").send().await {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.text().await {
+                    found = body.trim().parse::<IpAddr>().ok().filter(|ip| is_public_ip(*ip));
                 }
             }
         }
     }
-    // Fallback echo service (IPv4 only, plain-text reply).
-    let resp = client.get("https://api.ipify.org").send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let body = resp.text().await.ok()?;
-    body.trim().parse::<IpAddr>().ok().filter(|ip| is_public_ip(*ip))
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((found, Instant::now()));
+    found
 }
 
 fn parse_cloudflare_trace_ip(body: &str) -> Option<IpAddr> {
@@ -341,11 +361,7 @@ pub async fn monitor_traffic(metrics: Arc<NetworkTrafficMetrics>) {
 }
 
 async fn probe_cloudflare() -> Result<(f64, f64, f64), String> {
-    let client = Client::builder()
-        .timeout(PROBE_TIMEOUT)
-        .http1_only()
-        .build()
-        .map_err(|error| format!("could not create probe client: {error}"))?;
+    let client = crate::http::client(PROBE_TIMEOUT, true);
 
     let mut last_error = String::new();
     for attempt in 0..2 {

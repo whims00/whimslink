@@ -50,6 +50,38 @@ server if you want playable audio (`WHIMSLINK_FFMPEG_PATH` /
 starts and serves metadata/search — playback just fails with a clear
 warning in the log.
 
+
+### Setup and diagnosis commands
+
+Run these from the folder with `config.toml` (or pass the paths where noted):
+
+```sh
+whimslink config check                 # validate config, unknown keys, typos and env overrides
+whimslink doctor                       # config, tools, permissions, port, public URL, YouTube/Spotify reachability, auth
+whimslink init local                   # create config.toml from a preset: local, pterodactyl, vps, proxy
+whimslink init pterodactyl --path config.toml --force
+whimslink install-tools                # download verified yt-dlp (and Linux ffmpeg) into ./tools
+whimslink install-tools --write-config # also point audio.ffmpeg_path / audio.ytdlp_path at ./tools
+whimslink get-oauth-token android-vr --write-config  # save a token into [sources.youtube] without losing comments
+```
+
+`doctor` checks ffmpeg and yt-dlp in parallel and reports the real reason for a failure (missing file, permission denied, wrong architecture, non-zero exit, timeout) with one fix per failure. Tool checks and public IP lookup are cached so repeated checks are cheap.
+
+### New config options
+
+All of these live in `config.example.toml` with comments:
+
+- `server.public_port` and `server.public_url` (or `WHIMSLINK_PUBLIC_PORT` / `WHIMSLINK_PUBLIC_URL`) for NAT/Pterodactyl startup links.
+- `[sources.youtube].proxies`, `[sources.spotify].proxies`, `[sources.soundcloud].proxies` for per-source proxies. YouTube rotates proxies on `LOGIN_REQUIRED`/403/network failures, cools down failing proxies and exposes health in logs, `/healthz` and `/metrics`.
+- `[fallback]` for the fallback source chain (`enabled`, `sources`, `mirror_official_albums`).
+- `[rate_limit]` with global, per-IP, per-route (`[[rate_limit.rules]]`) limits, independent windows/bursts, in-flight concurrency caps, trusted proxy headers and exempt paths.
+- `cache.disk_preset` (`off`, `small`, `balanced`, `large`, `panel`) for restart-heavy panels.
+- `[logging] format = "json"` (or `json = true`) for structured JSON lines.
+- `player.prefetch_next` resolves the queued next track while the current one plays.
+- SIGHUP hot reloads log level, YouTube OAuth tokens/cookies and proxies without dropping sessions (`kill -HUP <pid>`).
+- `GET /healthz` returns secret-free readiness, auth, tool, cache and last upstream error status. `GET /metrics` exposes Prometheus text metrics.
+- `POST /v4/loadtracks`, `GET/POST /v4/loadstream`, numbered search prefixes such as `ytsearch5:query`, and `amsearch:` as an alias for `admsearch:`.
+
 ## Development
 
 ```sh

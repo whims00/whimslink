@@ -22,6 +22,8 @@ pub struct Config {
     pub sponsorblock: crate::sponsorblock::SponsorBlockConfig,
     pub lyrics: LyricsConfig,
     pub crossfade: crate::playback::crossfade::Settings,
+    pub fallback: FallbackConfig,
+    pub rate_limit: RateLimitConfig,
 }
 
 /// Lyrics providers, tried in this order until one has synced lyrics.
@@ -48,6 +50,14 @@ pub struct ServerConfig {
     /// Host/IP printed in the startup links instead of the machine's own
     /// (often private/container) address. Empty = auto-detect.
     pub public_host: String,
+    /// Public port printed in startup links when it differs from `port`
+    /// (for example a Pterodactyl allocation or router port forward).
+    #[serde(alias = "publicPort")]
+    pub public_port: Option<u16>,
+    /// Full public base URL, e.g. `https://node.example.com:8443`. When set
+    /// this wins over public_host/public_port for printed links.
+    #[serde(alias = "publicUrl")]
+    pub public_url: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -94,6 +104,9 @@ pub struct YoutubeConfig {
     /// Raw `Cookie` header value, as an alternative to `cookie_file`
     /// (environment-only is fine: `WHIMSLINK_YOUTUBE_COOKIES`).
     pub cookies: String,
+    /// Optional per-source HTTP(S) proxy URLs. Requests are rotated across
+    /// the list when YouTube rejects them (LOGIN_REQUIRED, 403, etc.).
+    pub proxies: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -109,6 +122,8 @@ pub struct SpotifyConfig {
     pub external_auth_enabled: bool,
     #[serde(alias = "externalAuthUrl")]
     pub external_auth_url: String,
+    /// Optional proxy URLs for Spotify API requests.
+    pub proxies: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -116,6 +131,9 @@ pub struct SpotifyConfig {
 pub struct PlayerConfig {
     pub max_players: usize,
     pub buffer_seconds: u32,
+    /// Resolve the queued next track while the current one is still playing,
+    /// so the start of the next track is already cached.
+    pub prefetch_next: bool,
 }
 
 /// How `loadtracks` treats Spotify tracks.
@@ -182,6 +200,11 @@ pub struct CacheConfig {
     pub disk: bool,
     pub disk_path: String,
     pub flush_interval_seconds: u64,
+    /// Optional convenience preset for restart-heavy panels:
+    /// "off", "small", "balanced", "large", or "panel".
+    /// Non-off presets enable disk persistence and tune size/flush interval.
+    #[serde(alias = "diskPreset")]
+    pub disk_preset: String,
 }
 
 /// Audio playback and Discord voice. When disabled, WhimsLink keeps resolving
@@ -206,16 +229,163 @@ pub struct AudioConfig {
 #[serde(default)]
 pub struct LoggingConfig {
     pub level: String,
-}impl Default for ServerConfig {
+    /// "text" (default) or "json" structured log lines.
+    pub format: String,
+    /// Optional boolean alias for format = "json" when true.
+    pub json: bool,
+}
+
+/// Fallback source chain used when the primary source cannot resolve or
+/// stream a track. Sources are tried in order.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct FallbackConfig {
+    pub enabled: bool,
+    /// Ordered source names: "soundcloud", "bandcamp", "deezer", "audiomack",
+    /// "youtube". Searchable sources are tried for metadata/stream fallbacks.
+    pub sources: Vec<String>,
+    /// When true, official album/artist metadata is carried into fallback
+    /// searches and preferred for album-style results.
+    pub mirror_official_albums: bool,
+}
+
+impl Default for FallbackConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sources: vec!["soundcloud".into(), "bandcamp".into()],
+            mirror_official_albums: false,
+        }
+    }
+}
+
+/// One configurable rate-limit rule. Rules are matched in order by method
+/// (empty = any) and path prefix (empty = any).
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct RateLimitRule {
+    pub name: String,
+    pub method: String,
+    pub path_prefix: String,
+    /// Requests allowed per window. 0 disables this rule.
+    pub max_requests: usize,
+    /// Window in milliseconds. 0 falls back to per_ip_window_ms/window_ms.
+    pub window_ms: u64,
+    /// Extra requests allowed above max_requests in one burst.
+    pub burst: u32,
+    /// Apply the rule per client IP (true) or across all clients (false).
+    pub per_ip: bool,
+}
+
+/// Highly configurable HTTP rate limiting. Disabled by default so existing
+/// deployments keep their behaviour. Every window, burst, per-IP/global/route
+/// and concurrency knob can be tuned independently.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct RateLimitConfig {
+    pub enabled: bool,
+    /// Default window for limits that set window_ms = 0.
+    pub window_ms: u64,
+    /// Global request cap across all clients per global_window_ms (0 disables).
+    pub max_requests: usize,
+    pub global_window_ms: u64,
+    /// Extra requests allowed in a burst for the global limiter.
+    pub burst: u32,
+    /// Per-client-IP request cap per per_ip_window_ms (0 disables).
+    pub per_ip_max_requests: usize,
+    pub per_ip_window_ms: u64,
+    /// Extra requests allowed in a burst for each IP.
+    pub per_ip_burst: u32,
+    /// Maximum in-flight HTTP requests across the whole node (0 = unlimited).
+    pub max_concurrent_requests: usize,
+    /// Maximum in-flight HTTP requests per client IP (0 = unlimited).
+    pub max_concurrent_per_ip: usize,
+    /// Maximum number of tracked client/route windows before eviction.
+    pub max_tracked_keys: usize,
+    /// Trust X-Forwarded-For / CF-Connecting-IP headers. Only enable behind
+    /// a reverse proxy you control.
+    pub trust_proxy_headers: bool,
+    /// Paths that skip rate limiting (health checks, dashboard, metrics...).
+    pub exempt_paths: Vec<String>,
+    /// Per-route overrides.
+    #[serde(rename = "rules")]
+    pub rules: Vec<RateLimitRule>,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            window_ms: 60_000,
+            max_requests: 0,
+            global_window_ms: 60_000,
+            burst: 0,
+            per_ip_max_requests: 120,
+            per_ip_window_ms: 60_000,
+            per_ip_burst: 20,
+            max_concurrent_requests: 0,
+            max_concurrent_per_ip: 0,
+            max_tracked_keys: 10_000,
+            trust_proxy_headers: false,
+            exempt_paths: vec![
+                "/".into(),
+                "/dashboard".into(),
+                "/healthz".into(),
+                "/metrics".into(),
+                "/version".into(),
+            ],
+            rules: Vec::new(),
+        }
+    }
+}
+impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             host: "0.0.0.0".into(),
             port: 2333,
             password: DEFAULT_PASSWORD.into(),
             public_host: String::new(),
+            public_port: None,
+            public_url: String::new(),
         }
     }
 }
+impl ServerConfig {
+    /// Best-effort public base URL (no trailing slash) for startup links.
+    /// public_url wins, then public_host/public_port, then None (auto-detect).
+    pub fn public_base_url(&self) -> Option<String> {
+        let url = self.public_url.trim().trim_end_matches('/');
+        if !url.is_empty() {
+            if url.contains("://") {
+                return Some(url.to_string());
+            }
+            return Some(format!("http://{url}"));
+        }
+        let host = self.public_host.trim();
+        if host.is_empty() {
+            return None;
+        }
+        if host.contains("://") {
+            return Some(host.trim_end_matches('/').to_string());
+        }
+        let port = self.public_port.unwrap_or(self.port);
+        let host_part = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        if port == 80 {
+            Some(format!("http://{host_part}"))
+        } else {
+            Some(format!("http://{host_part}:{port}"))
+        }
+    }
+
+    pub fn advertised_port(&self) -> u16 {
+        self.public_port.unwrap_or(self.port)
+    }
+}
+
 impl Default for YoutubeConfig {
     fn default() -> Self {
         Self {
@@ -224,6 +394,7 @@ impl Default for YoutubeConfig {
             android_vr_refresh_tokens: Vec::new(),
             cookie_file: String::new(),
             cookies: String::new(),
+            proxies: Vec::new(),
         }
     }
 }
@@ -236,6 +407,7 @@ impl Default for SpotifyConfig {
             client_secret: String::new(),
             external_auth_enabled: false,
             external_auth_url: DEFAULT_SPOTIFY_EXTERNAL_AUTH_URL.into(),
+            proxies: Vec::new(),
         }
     }
 }
@@ -244,6 +416,7 @@ impl Default for PlayerConfig {
         Self {
             max_players: 100,
             buffer_seconds: 5,
+            prefetch_next: true,
         }
     }
 }
@@ -275,6 +448,7 @@ impl Default for CacheConfig {
             disk: false,
             disk_path: "whimslink-cache.json".into(),
             flush_interval_seconds: 60,
+            disk_preset: String::new(),
         }
     }
 }
@@ -294,6 +468,8 @@ impl Default for LoggingConfig {
     fn default() -> Self {
         Self {
             level: "info".into(),
+            format: "text".into(),
+            json: false,
         }
     }
 }
@@ -334,6 +510,13 @@ impl Config {
     /// Loads config.toml (creating it from the example if missing), then applies env overrides.
     /// Returns the config and whether we had to create the file. Logging is not up yet, so main prints the notice.
     pub fn load() -> Result<(Config, bool), String> {
+        let (config, created, _warnings) = Self::load_with_warnings()?;
+        Ok((config, created))
+    }
+
+    /// Same as `load`, plus non-fatal validation warnings (unknown keys, typos,
+    /// suspicious values) that main/config check can print once logging exists.
+    pub fn load_with_warnings() -> Result<(Config, bool, Vec<String>), String> {
         let mut created = false;
         if !Path::new(CONFIG_PATH).exists() {
             if Path::new(LEGACY_CONFIG_PATH).exists() {
@@ -348,23 +531,185 @@ impl Config {
         }
         let raw = fs::read_to_string(CONFIG_PATH)
             .map_err(|e| format!("Could not read {CONFIG_PATH}: {e}."))?;
+        let mut warnings = Self::validate_raw(&raw);
         let mut cfg: Config =
             toml::from_str(&raw).map_err(|e| format!("{CONFIG_PATH} is invalid: {e}"))?;
+        cfg.apply_cache_preset()?;
         cfg.apply_env()?;
-        Ok((cfg, created))
+        cfg.resolve_installed_tools();
+        warnings.extend(cfg.validate());
+        Ok((cfg, created, warnings))
+    }
+
+    /// Parses raw config text and reports unknown keys / likely typos without
+    /// rejecting the file. Known keys come from the embedded example config.
+    pub fn validate_raw(raw: &str) -> Vec<String> {
+        let Ok(value) = raw.parse::<toml::Value>() else {
+            return Vec::new(); // syntax errors are reported by the parser
+        };
+        let known = known_config_keys();
+        let mut keys = std::collections::HashSet::new();
+        collect_leaf_paths(&value, "", &mut keys);
+        let mut warnings = Vec::new();
+        for key in keys {
+            if !known.contains(&key) {
+                let suggestion = closest_key(&key, known);
+                let suffix = suggestion
+                    .map(|candidate| format!(" Did you mean `{candidate}`?"))
+                    .unwrap_or_default();
+                warnings.push(format!("Unknown config key: {key}.{suffix}"));
+            }
+        }
+        warnings
+    }
+
+    /// Semantic checks that do not prevent startup.
+    pub fn validate(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.server.password == DEFAULT_PASSWORD {
+            warnings.push("server.password is still the default; change it before exposing this node.".into());
+        }
+        if !self.server.public_url.trim().is_empty()
+            && !self.server.public_url.starts_with("http://")
+            && !self.server.public_url.starts_with("https://")
+        {
+            warnings.push(format!(
+                "server.public_url = {:?} has no http:// or https:// scheme.",
+                self.server.public_url
+            ));
+        }
+        match self.logging.format.trim().to_ascii_lowercase().as_str() {
+            "text" | "json" | "pretty" | "jsonl" => {}
+            other => warnings.push(format!(
+                "logging.format = {other:?} is not text or json; using text."
+            )),
+        }
+        if self.rate_limit.enabled
+            && self.rate_limit.max_requests == 0
+            && self.rate_limit.per_ip_max_requests == 0
+            && self.rate_limit.max_concurrent_requests == 0
+            && self.rate_limit.max_concurrent_per_ip == 0
+            && !self.rate_limit.rules.iter().any(|rule| rule.max_requests > 0)
+        {
+            warnings.push(
+                "rate_limit.enabled is true but every limit is 0; no requests will be limited.".into(),
+            );
+        }
+        if self.fallback.enabled {
+            let known_sources = ["youtube", "soundcloud", "deezer", "bandcamp", "audiomack", "spotify"];
+            for name in &self.fallback.sources {
+                if !known_sources.contains(&name.trim().to_ascii_lowercase().as_str()) {
+                    warnings.push(format!(
+                        "fallback.sources contains unknown source {name:?}; it will be skipped."
+                    ));
+                }
+            }
+        }
+        if self.cache.disk && self.cache.disk_path.trim().is_empty() {
+            warnings.push("cache.disk is true but cache.disk_path is empty; disk cache is disabled.".into());
+        }
+        if self.audio.enabled && self.audio.ffmpeg_path.trim().is_empty() {
+            warnings.push("audio.ffmpeg_path is empty.".into());
+        }
+        if self.audio.enabled && self.audio.ytdlp_path.trim().is_empty() {
+            warnings.push("audio.ytdlp_path is empty.".into());
+        }
+        warnings
+    }
+
+    /// If audio paths are bare command names ("ffmpeg", "yt-dlp") and a
+    /// managed binary exists in ./tools, point the config at it.
+    pub fn resolve_installed_tools(&mut self) {
+        let exe = if cfg!(windows) { ".exe" } else { "" };
+        for (slot, name) in [
+            (&mut self.audio.ffmpeg_path, "ffmpeg"),
+            (&mut self.audio.ytdlp_path, "yt-dlp"),
+        ] {
+            let current = slot.trim();
+            if current.contains('/') || current.contains('\\') {
+                continue;
+            }
+            let candidate = Path::new("tools").join(format!("{name}{exe}"));
+            if candidate.exists() {
+                *slot = candidate.to_string_lossy().to_string();
+            }
+        }
+    }
+
+    pub(crate) fn apply_cache_preset(&mut self) -> Result<(), String> {
+        let preset = self.cache.disk_preset.trim().to_ascii_lowercase();
+        match preset.as_str() {
+            "" | "default" => {}
+            "off" | "none" | "disabled" => self.cache.disk = false,
+            "small" => {
+                self.cache.disk = true;
+                self.cache.max_entries = self.cache.max_entries.min(5_000).max(100);
+                self.cache.flush_interval_seconds = 120;
+                if self.cache.disk_path.trim().is_empty() {
+                    self.cache.disk_path = "whimslink-cache.json".into();
+                }
+            }
+            "balanced" => {
+                self.cache.disk = true;
+                self.cache.max_entries = self.cache.max_entries.max(10_000);
+                self.cache.flush_interval_seconds = 60;
+                if self.cache.disk_path.trim().is_empty() {
+                    self.cache.disk_path = "whimslink-cache.json".into();
+                }
+            }
+            "large" => {
+                self.cache.disk = true;
+                self.cache.max_entries = self.cache.max_entries.max(50_000);
+                self.cache.flush_interval_seconds = 30;
+                if self.cache.disk_path.trim().is_empty() {
+                    self.cache.disk_path = "whimslink-cache.json".into();
+                }
+            }
+            "panel" | "persistent" => {
+                self.cache.disk = true;
+                self.cache.max_entries = self.cache.max_entries.max(10_000);
+                self.cache.flush_interval_seconds = 60;
+                if self.cache.disk_path.trim().is_empty()
+                    || self.cache.disk_path == "whimslink-cache.json"
+                {
+                    self.cache.disk_path = "cache/whimslink-cache.json".into();
+                }
+            }
+            other => {
+                return Err(format!(
+                    "cache.disk_preset = {other:?} is not valid; use off, small, balanced, large, or panel."
+                ))
+            }
+        }
+        Ok(())
     }
 
     fn apply_env(&mut self) -> Result<(), String> {
-        if let Some(v) = env("WHIMSLINK_HOST") {
+        if let Some(v) = env_any(&["WHIMSLINK_HOST", "HOST"]) {
             self.server.host = v;
         }
         if let Some(v) = env("WHIMSLINK_PORT") {
             self.server.port = v
                 .parse()
                 .map_err(|_| format!("WHIMSLINK_PORT is not a valid port: {v}"))?;
+        } else if let Some(v) = env("PORT") {
+            self.server.port = v
+                .trim()
+                .parse()
+                .map_err(|_| format!("PORT is not a valid port: {v}"))?;
         }
         if let Some(v) = env("WHIMSLINK_PUBLIC_HOST") {
             self.server.public_host = v;
+        }
+        if let Some(v) = env("WHIMSLINK_PUBLIC_PORT") {
+            let port = v
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| format!("WHIMSLINK_PUBLIC_PORT is not a valid port: {v}"))?;
+            self.server.public_port = Some(port);
+        }
+        if let Some(v) = env("WHIMSLINK_PUBLIC_URL") {
+            self.server.public_url = v;
         }
         if let Some(v) = env("WHIMSLINK_PASSWORD") {
             self.server.password = v;
@@ -391,6 +736,12 @@ impl Config {
         if let Some(v) = env("WHIMSLINK_LOG") {
             self.logging.level = v;
         }
+        if let Some(v) = env("WHIMSLINK_LOG_FORMAT") {
+            self.logging.format = v;
+        }
+        if let Some(v) = env("WHIMSLINK_LOG_JSON") {
+            self.logging.json = env_bool("WHIMSLINK_LOG_JSON", &v)?;
+        }
         if let Some(v) = env_any(&[
             "WHIMSLINK_YOUTUBE_TV_REFRESH_TOKEN",
             "WHIMSLINK_YOUTUBE_TV_REFRESH_TOKENS",
@@ -416,6 +767,68 @@ impl Config {
         }
         if let Some(v) = env("WHIMSLINK_YOUTUBE_COOKIES") {
             self.sources.youtube.cookies = v;
+        }
+        if let Some(v) = env_any(&["WHIMSLINK_YOUTUBE_PROXIES", "WHIMSLINK_YOUTUBE_PROXY"]) {
+            self.sources.youtube.proxies = split_list(&v);
+        }
+        if let Some(v) = env_any(&["WHIMSLINK_SPOTIFY_PROXIES", "WHIMSLINK_SPOTIFY_PROXY"]) {
+            self.sources.spotify.proxies = split_list(&v);
+        }
+        if let Some(v) = env_any(&["WHIMSLINK_SOUNDCLOUD_PROXIES", "WHIMSLINK_SOUNDCLOUD_PROXY"]) {
+            self.sources.soundcloud.proxies = split_list(&v);
+        }
+        if let Some(v) = env("WHIMSLINK_FALLBACK_ENABLED") {
+            self.fallback.enabled = env_bool("WHIMSLINK_FALLBACK_ENABLED", &v)?;
+        }
+        if let Some(v) = env("WHIMSLINK_FALLBACK_SOURCES") {
+            self.fallback.sources = split_list(&v);
+        }
+        if let Some(v) = env("WHIMSLINK_MIRROR_OFFICIAL_ALBUMS") {
+            self.fallback.mirror_official_albums =
+                env_bool("WHIMSLINK_MIRROR_OFFICIAL_ALBUMS", &v)?;
+        }
+        if let Some(v) = env("WHIMSLINK_RATE_LIMIT_ENABLED") {
+            self.rate_limit.enabled = env_bool("WHIMSLINK_RATE_LIMIT_ENABLED", &v)?;
+        }
+        if let Some(v) = env("WHIMSLINK_RATE_LIMIT_WINDOW_MS") {
+            self.rate_limit.window_ms = env_u64("WHIMSLINK_RATE_LIMIT_WINDOW_MS", &v)?.max(1);
+        }
+        if let Some(v) = env("WHIMSLINK_RATE_LIMIT_MAX_REQUESTS") {
+            self.rate_limit.max_requests = env_usize("WHIMSLINK_RATE_LIMIT_MAX_REQUESTS", &v)?;
+        }
+        if let Some(v) = env("WHIMSLINK_RATE_LIMIT_GLOBAL_WINDOW_MS") {
+            self.rate_limit.global_window_ms =
+                env_u64("WHIMSLINK_RATE_LIMIT_GLOBAL_WINDOW_MS", &v)?.max(1);
+        }
+        if let Some(v) = env("WHIMSLINK_RATE_LIMIT_BURST") {
+            self.rate_limit.burst = env_u64("WHIMSLINK_RATE_LIMIT_BURST", &v)?.min(u32::MAX as u64) as u32;
+        }
+        if let Some(v) = env("WHIMSLINK_RATE_LIMIT_PER_IP_MAX_REQUESTS") {
+            self.rate_limit.per_ip_max_requests =
+                env_usize("WHIMSLINK_RATE_LIMIT_PER_IP_MAX_REQUESTS", &v)?;
+        }
+        if let Some(v) = env("WHIMSLINK_RATE_LIMIT_PER_IP_WINDOW_MS") {
+            self.rate_limit.per_ip_window_ms =
+                env_u64("WHIMSLINK_RATE_LIMIT_PER_IP_WINDOW_MS", &v)?.max(1);
+        }
+        if let Some(v) = env("WHIMSLINK_RATE_LIMIT_PER_IP_BURST") {
+            self.rate_limit.per_ip_burst =
+                env_u64("WHIMSLINK_RATE_LIMIT_PER_IP_BURST", &v)?.min(u32::MAX as u64) as u32;
+        }
+        if let Some(v) = env("WHIMSLINK_RATE_LIMIT_MAX_CONCURRENT") {
+            self.rate_limit.max_concurrent_requests =
+                env_usize("WHIMSLINK_RATE_LIMIT_MAX_CONCURRENT", &v)?;
+        }
+        if let Some(v) = env("WHIMSLINK_RATE_LIMIT_MAX_CONCURRENT_PER_IP") {
+            self.rate_limit.max_concurrent_per_ip =
+                env_usize("WHIMSLINK_RATE_LIMIT_MAX_CONCURRENT_PER_IP", &v)?;
+        }
+        if let Some(v) = env("WHIMSLINK_RATE_LIMIT_TRUST_PROXY") {
+            self.rate_limit.trust_proxy_headers =
+                env_bool("WHIMSLINK_RATE_LIMIT_TRUST_PROXY", &v)?;
+        }
+        if let Some(v) = env("WHIMSLINK_RATE_LIMIT_EXEMPT_PATHS") {
+            self.rate_limit.exempt_paths = split_list(&v);
         }
         if let Some(v) = env("WHIMSLINK_RESOLVE_MODE") {
             self.resolve.mode = ResolveMode::parse(&v).ok_or_else(|| {
@@ -459,6 +872,10 @@ impl Config {
         if let Some(v) = env("WHIMSLINK_CACHE_DISK_PATH") {
             self.cache.disk_path = v;
         }
+        if let Some(v) = env("WHIMSLINK_CACHE_DISK_PRESET") {
+            self.cache.disk_preset = v;
+            self.apply_cache_preset()?;
+        }
         if let Some(v) = env("WHIMSLINK_AUDIO_ENABLED") {
             self.audio.enabled = env_bool("WHIMSLINK_AUDIO_ENABLED", &v)?;
         }
@@ -476,6 +893,248 @@ impl Config {
             self.audio.start_timeout_seconds =
                 env_u64("WHIMSLINK_AUDIO_START_TIMEOUT_SECONDS", &v)?.max(1);
         }
+        if self.logging.json {
+            self.logging.format = "json".into();
+        }
         Ok(())
+    }
+}
+
+fn split_list(value: &str) -> Vec<String> {
+    value
+        .split([',', '\n'])
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+/// Known leaf keys come from the embedded example config plus backwards
+/// compatible serde aliases and the array-of-tables rule schema.
+fn known_config_keys() -> &'static std::collections::HashSet<String> {
+    static KEYS: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    KEYS.get_or_init(|| {
+        let mut keys = std::collections::HashSet::new();
+        if let Ok(value) = EXAMPLE.parse::<toml::Value>() {
+            collect_leaf_paths(&value, "", &mut keys);
+        }
+        for alias in [
+            "server.publicPort",
+            "server.public_port",
+            "server.publicUrl",
+            "sources.youtube.tvRefreshTokens",
+            "sources.youtube.androidVrRefreshTokens",
+            "sources.youtube.cookieFile",
+            "sources.spotify.clientId",
+            "sources.spotify.clientSecret",
+            "sources.spotify.externalAuthEnabled",
+            "sources.spotify.externalAuthUrl",
+            "cache.diskPreset",
+        ] {
+            keys.insert(alias.to_string());
+        }
+        for field in ["name", "method", "path_prefix", "max_requests", "window_ms", "burst", "per_ip"] {
+            keys.insert(format!("rate_limit.rules[].{field}"));
+        }
+        keys
+    })
+}
+
+fn collect_leaf_paths(value: &toml::Value, prefix: &str, out: &mut std::collections::HashSet<String>) {
+    match value {
+        toml::Value::Table(table) => {
+            for (key, child) in table {
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                collect_leaf_paths(child, &path, out);
+            }
+        }
+        toml::Value::Array(items) => {
+            let tables: Vec<&toml::Value> = items.iter().filter(|item| item.is_table()).collect();
+            if !tables.is_empty() {
+                for table in tables {
+                    collect_leaf_paths(table, &format!("{prefix}[]"), out);
+                }
+            } else {
+                out.insert(prefix.to_string());
+            }
+        }
+        _ => {
+            out.insert(prefix.to_string());
+        }
+    }
+}
+
+fn closest_key<'a>(key: &str, known: &'a std::collections::HashSet<String>) -> Option<&'a str> {
+    let leaf = key.rsplit('.').next().unwrap_or(key);
+    if let Some(found) = known.get(leaf) {
+        return Some(found.as_str());
+    }
+    let parent = key.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+    let mut best: Option<(usize, &str)> = None;
+    for candidate in known {
+        if parent.is_empty() || candidate.starts_with(&format!("{parent}.")) {
+            let distance = levenshtein(leaf, candidate.rsplit('.').next().unwrap_or(candidate));
+            if distance <= 2 && best.map(|(d, _)| distance < d).unwrap_or(true) {
+                best = Some((distance, candidate.as_str()));
+            }
+        }
+    }
+    best.map(|(_, candidate)| candidate)
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j + 1] + 1)
+                .min(cur[j] + 1)
+                .min(prev[j] + usize::from(ca != cb));
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+
+/// The embedded example config, used by `init` and the OAuth config writer.
+pub fn example_config() -> &'static str {
+    EXAMPLE
+}
+
+/// Adds a refresh token to `[sources.youtube]` in raw TOML while preserving
+/// comments and formatting. Deduplicates an identical token.
+pub fn add_refresh_token_to_toml(raw: &str, key: &str, token: &str) -> Result<String, String> {
+    if !matches!(key, "tv_refresh_tokens" | "android_vr_refresh_tokens") {
+        return Err(format!("unsupported refresh token key: {key}"));
+    }
+    let mut doc: toml_edit::DocumentMut = raw
+        .parse()
+        .map_err(|error| format!("config.toml is not valid TOML: {error}"))?;
+    if !doc.contains_key("sources") {
+        doc.insert("sources", toml_edit::Item::Table(toml_edit::Table::new()));
+    }
+    let sources = doc["sources"]
+        .as_table_mut()
+        .ok_or("config.toml has a [sources] section that is not a table")?;
+    if !sources.contains_key("youtube") {
+        sources.insert("youtube", toml_edit::Item::Table(toml_edit::Table::new()));
+    }
+    let youtube = sources["youtube"]
+        .as_table_mut()
+        .ok_or("config.toml has a [sources.youtube] section that is not a table")?;
+    if !youtube.contains_key(key) {
+        youtube.insert(key, toml_edit::Item::Value(toml_edit::Value::Array(toml_edit::Array::new())));
+    }
+    let array = youtube[key]
+        .as_array_mut()
+        .ok_or_else(|| format!("sources.youtube.{key} is not an array"))?;
+    if !array.iter().any(|value| value.as_str() == Some(token)) {
+        array.push(token);
+    }
+    Ok(doc.to_string())
+}
+
+/// Writes a refresh token into `path`, creating the file from the example if
+/// missing, atomically and without discarding comments.
+pub fn write_refresh_token(path: &Path, key: &str, token: &str) -> Result<(), String> {
+    let raw = if path.exists() {
+        fs::read_to_string(path).map_err(|error| format!("Could not read {}: {error}", path.display()))?
+    } else {
+        EXAMPLE.to_string()
+    };
+    let updated = add_refresh_token_to_toml(&raw, key, token)?;
+    let temp = path.with_extension("toml.tmp");
+    fs::write(&temp, updated).map_err(|error| format!("Could not write {}: {error}", temp.display()))?;
+    fs::rename(&temp, path).map_err(|error| format!("Could not replace {}: {error}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_keys_are_reported_with_a_suggestion() {
+        let raw = "[server]\nport = 2333\nprot = 2334\n";
+        let warnings = Config::validate_raw(raw);
+        assert!(warnings.iter().any(|warning| warning.contains("prot")), "{warnings:?}");
+        assert!(warnings.iter().any(|warning| warning.contains("Did you mean")), "{warnings:?}");
+    }
+
+    #[test]
+    fn the_example_config_has_no_unknown_key_warnings() {
+        let warnings = Config::validate_raw(EXAMPLE);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let parsed: Config = toml::from_str(EXAMPLE).expect("example parses");
+        assert_eq!(parsed.rate_limit.per_ip_max_requests, 120);
+    }
+
+    #[test]
+    fn new_rate_limit_rules_and_public_port_are_known_keys() {
+        let raw = r#"
+[server]
+public_port = 8443
+public_url = "https://node.example.com"
+
+[rate_limit]
+enabled = true
+[[rate_limit.rules]]
+name = "loadtracks"
+method = "GET"
+path_prefix = "/v4/loadtracks"
+max_requests = 20
+window_ms = 60000
+burst = 5
+per_ip = true
+"#;
+        let warnings = Config::validate_raw(raw);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let parsed: Config = toml::from_str(raw).unwrap();
+        assert!(parsed.rate_limit.enabled);
+        assert_eq!(parsed.rate_limit.rules.len(), 1);
+        assert_eq!(parsed.server.public_port, Some(8443));
+    }
+
+    #[test]
+    fn cache_presets_tune_disk_settings() {
+        let mut cfg = Config::default();
+        cfg.cache.disk_preset = "panel".into();
+        cfg.apply_cache_preset().unwrap();
+        assert!(cfg.cache.disk);
+        assert_eq!(cfg.cache.disk_path, "cache/whimslink-cache.json");
+        cfg.cache.disk_preset = "nonsense".into();
+        assert!(cfg.apply_cache_preset().is_err());
+    }
+
+    #[test]
+    fn public_url_and_public_port_build_startup_links() {
+        let mut server = ServerConfig::default();
+        server.public_host = "node.example.com".into();
+        server.public_port = Some(8443);
+        assert_eq!(server.public_base_url().as_deref(), Some("http://node.example.com:8443"));
+        server.public_url = "https://edge.example.com/".into();
+        assert_eq!(server.public_base_url().as_deref(), Some("https://edge.example.com"));
+        assert_eq!(server.advertised_port(), 8443);
+    }
+
+    #[test]
+    fn refresh_token_writer_preserves_comments_and_deduplicates() {
+        let raw = "# top comment\n[server]\nport = 2333\n\n[sources.youtube]\n# keep me\ntv_refresh_tokens = []\n";
+        let once = add_refresh_token_to_toml(raw, "tv_refresh_tokens", "1//secret-token").unwrap();
+        assert!(once.contains("# top comment"));
+        assert!(once.contains("# keep me"));
+        assert!(once.contains("\"1//secret-token\""));
+        let twice = add_refresh_token_to_toml(&once, "tv_refresh_tokens", "1//secret-token").unwrap();
+        assert_eq!(twice.matches("1//secret-token").count(), 1);
+        let vr = add_refresh_token_to_toml(&once, "android_vr_refresh_tokens", "1//vr").unwrap();
+        let parsed: Config = toml::from_str(&vr).unwrap();
+        assert_eq!(parsed.sources.youtube.tv_refresh_tokens.len(), 1);
+        assert_eq!(parsed.sources.youtube.android_vr_refresh_tokens.len(), 1);
     }
 }

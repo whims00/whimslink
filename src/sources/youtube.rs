@@ -14,7 +14,7 @@ use crate::{
     sources::track::Track,
     ytstream::YtAuth,
 };
-use reqwest::{header, Client, StatusCode};
+use reqwest::{header, StatusCode};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -77,7 +77,6 @@ const VARIANT_ACOUSTIC: u16 = 1 << 6;
 #[derive(Clone)]
 pub struct YoutubeSource {
     enabled: bool,
-    client: Client,
     searches: Arc<Semaphore>,
     cache: Arc<TtlCache<Arc<Track>>>,
     misses: Arc<TtlCache<Arc<str>>>,
@@ -96,12 +95,6 @@ pub struct YoutubeSource {
 impl YoutubeSource {
     pub fn new(config: &YoutubeConfig, resolve: &ResolveConfig, cache: &CacheConfig) -> Self {
         let enabled = config.enabled;
-        let client = Client::builder()
-            .timeout(Duration::from_secs(resolve.request_timeout_seconds.max(1)))
-            .pool_max_idle_per_host(32)
-            .tcp_nodelay(true)
-            .build()
-            .unwrap_or_else(|_| Client::new());
         let track_cache = Arc::new(TtlCache::new(
             cache.enabled,
             Duration::from_secs(cache.track_ttl_seconds.max(1)),
@@ -109,7 +102,6 @@ impl YoutubeSource {
         ));
         let source = Self {
             enabled,
-            client,
             searches: Arc::new(Semaphore::new(resolve.concurrency.max(1))),
             cache: track_cache,
             misses: Arc::new(TtlCache::new(
@@ -377,17 +369,8 @@ impl YoutubeSource {
 
     /// One InnerTube HTTP request with bounded retries for transient failures.
     async fn post_json(&self, url: &str, body: &Value, kind: SearchKind) -> Result<Value, String> {
-        let mut request = self
-            .client
-            .post(url)
-            .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-            .header(header::CONTENT_TYPE, "application/json");
-        if kind == SearchKind::Music {
-            request = request
-                .header(header::ORIGIN, "https://music.youtube.com")
-                .header(header::REFERER, "https://music.youtube.com/");
-        }
-        let request = request.json(body);
+        let pool = self.auth.proxy_pool();
+        let order = pool.order();
 
         // The breaker records one outcome per post_json call (after retries),
         // for every caller - not only the half-open probe. Recording only
@@ -416,6 +399,7 @@ impl YoutubeSource {
 
         let mut last_error = String::from("YouTube search failed.");
         let mut made_attempt = false;
+        let mut last_proxy = order.first().copied().unwrap_or(0);
         for attempt in 0..self.attempts {
             if attempt > 0 {
                 tokio::time::sleep(backoff(attempt - 1, 150, MAX_RETRY_DELAY_MS)).await;
@@ -428,15 +412,25 @@ impl YoutubeSource {
                 );
             }
 
-            let Some(request) = request.try_clone() else {
-                self.breaker.record_failure();
-                return Err("YouTube search request could not be retried.".into());
-            };
+            let proxy = order[attempt % order.len().max(1)];
+            last_proxy = proxy;
+            let mut request = pool
+                .client(proxy)
+                .post(url)
+                .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+                .header(header::CONTENT_TYPE, "application/json");
+            if kind == SearchKind::Music {
+                request = request
+                    .header(header::ORIGIN, "https://music.youtube.com")
+                    .header(header::REFERER, "https://music.youtube.com/");
+            }
+            let request = request.json(body);
 
             let response = match request.send().await {
                 Ok(response) => response,
                 Err(error) => {
                     last_error = format!("could not reach YouTube search: {error}");
+                    pool.mark_failure(proxy, &last_error);
                     made_attempt = true;
                     drop(_slot.take());
                     continue;
@@ -454,6 +448,7 @@ impl YoutubeSource {
                     .min(MAX_RETRY_DELAY_MS);
                 drop(response);
                 last_error = format!("YouTube search returned HTTP {status}.");
+                pool.mark_failure(proxy, &last_error);
                 made_attempt = true;
                 drop(_slot.take());
                 tokio::time::sleep(Duration::from_millis(retry_after)).await;
@@ -461,6 +456,7 @@ impl YoutubeSource {
             }
             if !status.is_success() {
                 self.breaker.record_failure();
+                pool.mark_failure(proxy, &format!("HTTP {status}"));
                 return Err(format!("YouTube search returned HTTP {status}."));
             }
 
@@ -474,13 +470,19 @@ impl YoutubeSource {
                 }
             };
             self.breaker.record_success();
+            pool.mark_success(proxy);
             return Ok(payload);
         }
 
         if made_attempt {
             self.breaker.record_failure();
+            pool.mark_failure(last_proxy, &last_error);
         }
-        Err(last_error)
+        let mut message = last_error;
+        if message.to_ascii_lowercase().contains("login_required") {
+            message.push_str(" Run `whimslink get-oauth-token android-vr` (or `tv`), set cookies, or configure [sources.youtube].proxies.");
+        }
+        Err(message)
     }
 }
 

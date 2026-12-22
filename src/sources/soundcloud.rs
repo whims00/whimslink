@@ -5,7 +5,7 @@
 // client id is scraped from soundcloud.com (or set in config.toml).
 
 use super::common::{
-    empty_value, error_value, http, non_empty, playlist_value, search_value, single_track_value,
+    empty_value, error_value, non_empty, playlist_value, search_value, single_track_value,
     text_or_number, track_value, StreamSpec,
 };
 use super::track::Track;
@@ -30,6 +30,8 @@ pub struct SoundCloudConfig {
     pub enabled: bool,
     /// Leave empty to find one automatically.
     pub client_id: String,
+    /// Optional proxy URLs for SoundCloud API requests.
+    pub proxies: Vec<String>,
 }
 
 impl Default for SoundCloudConfig {
@@ -37,6 +39,7 @@ impl Default for SoundCloudConfig {
         Self {
             enabled: true,
             client_id: String::new(),
+            proxies: Vec::new(),
         }
     }
 }
@@ -349,13 +352,21 @@ fn select_transcoding(body: &Value) -> Result<Value, (String, &'static str)> {
 pub struct SoundCloud {
     configured: Option<String>,
     scraped: Arc<Mutex<Option<(String, Instant)>>>,
+    http: reqwest::Client,
 }
 
 impl SoundCloud {
     pub fn new(config: &SoundCloudConfig) -> Self {
+        let pool = crate::http::ProxyPool::new(&config.proxies, std::time::Duration::from_secs(20), true);
+        let http = if config.proxies.iter().any(|proxy| !proxy.trim().is_empty()) {
+            pool.client(0)
+        } else {
+            super::common::http()
+        };
         Self {
             configured: Some(config.client_id.trim().to_string()).filter(|id| !id.is_empty()),
             scraped: Arc::default(),
+            http,
         }
     }
 
@@ -375,8 +386,8 @@ impl SoundCloud {
             .any(|pattern| pattern.is_match(id))
     }
 
-    async fn scrape_client_id() -> Result<String, String> {
-        let page = http()
+    async fn scrape_client_id(&self) -> Result<String, String> {
+        let page = self.http
             .get(SOUNDCLOUD_URL)
             .send()
             .await
@@ -396,9 +407,11 @@ impl SoundCloud {
         }
         // The id sits in one of the site's scripts. Ask all of them at once.
         let mut requests = tokio::task::JoinSet::new();
+        let http = self.http.clone();
         for asset in assets {
+            let http = http.clone();
             requests.spawn(async move {
-                let body = http().get(&asset).send().await.ok()?.text().await.ok()?;
+                let body = http.get(&asset).send().await.ok()?.text().await.ok()?;
                 client_id_pattern()
                     .captures(&body)
                     .map(|found| found[1].to_string())
@@ -426,7 +439,7 @@ impl SoundCloud {
                 return Ok(id.clone());
             }
         }
-        let id = Self::scrape_client_id().await?;
+        let id = self.scrape_client_id().await?;
         info!(tag = "sources", "Loaded a SoundCloud client id.");
         *self.scraped.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((id.clone(), Instant::now()));
@@ -448,7 +461,7 @@ impl SoundCloud {
             let client_id = self.client_id().await?;
             let mut query: Vec<(&str, String)> = params.to_vec();
             query.push(("client_id", client_id));
-            let response = http()
+            let response = self.http
                 .get(format!("{BASE_URL}{path}"))
                 .query(&query)
                 .send()
@@ -489,7 +502,7 @@ impl SoundCloud {
         }
         let mut url = identifier.to_string();
         if short_pattern().is_match(&url) {
-            let response = http()
+            let response = self.http
                 .head(&url)
                 .send()
                 .await
@@ -726,7 +739,7 @@ impl SoundCloud {
             "{}?client_id={client_id}",
             selected["url"].as_str().unwrap_or_default()
         );
-        let response = http()
+        let response = self.http
             .get(&auth_url)
             .send()
             .await

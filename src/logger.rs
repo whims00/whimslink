@@ -13,8 +13,11 @@ use tracing::{
 use tracing_subscriber::{
     fmt::writer::MakeWriter,
     fmt::{format::Writer, FmtContext, FormatEvent, FormatFields},
+    layer::SubscriberExt,
     registry::LookupSpan,
-    EnvFilter,
+    reload,
+    util::SubscriberInitExt,
+    EnvFilter, Registry,
 };
 
 // Every line looks like:  [12:34:56] [boot] › Loaded config.
@@ -248,14 +251,35 @@ where
 }
 
 /// Sets up logging. Colors are off when piped to a file or when NO_COLOR is set.
-pub fn init(level: &str) {
+static RELOAD_HANDLE: OnceLock<reload::Handle<EnvFilter, Registry>> = OnceLock::new();
+
+pub fn normalize_format(format: &str, json: bool) -> &'static str {
+    if json {
+        return "json";
+    }
+    match format.trim().to_ascii_lowercase().as_str() {
+        "json" | "jsonl" => "json",
+        _ => "text",
+    }
+}
+
+/// Initialises the logger with the configured level and text/json format.
+/// The filter is installed through a reload handle so SIGHUP can change the
+/// log level without restarting the server.
+pub fn init_with_config(config: &crate::config::LoggingConfig) {
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     let truecolor = std::env::var("COLORTERM")
         .map(|v| v.contains("truecolor") || v.contains("24bit"))
         .unwrap_or(false);
-    let subscriber = tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_new(level).unwrap_or_else(|_| EnvFilter::new("info")))
-        .event_format(Pretty { color, truecolor });
+    let format = normalize_format(&config.format, config.json);
+    let filter = EnvFilter::try_new(&config.level).unwrap_or_else(|_| EnvFilter::new("info"));
+    let (filter, handle) = reload::Layer::new(filter);
+    let _ = RELOAD_HANDLE.set(handle);
+    let registry = tracing_subscriber::registry().with(filter);
+    if format == "json" {
+        registry.with(tracing_subscriber::fmt::layer().json()).init();
+        return;
+    }
     // In-place redraws (indicatif) look right on a real terminal, but hosting
     // panels such as Pterodactyl allocate a PTY whose width does not match the
     // browser terminal, and their console keeps every redraw: each line shows
@@ -267,12 +291,29 @@ pub fn init(level: &str) {
             Pretty { color, truecolor },
         );
         let _ = INTERACTIVE_OUTPUT.set(output.clone());
-        subscriber
-            .with_writer(InteractiveMakeWriter { output })
+        registry
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .event_format(Pretty { color, truecolor })
+                    .with_writer(InteractiveMakeWriter { output }),
+            )
             .init();
     } else {
-        subscriber.init();
+        registry
+            .with(tracing_subscriber::fmt::layer().event_format(Pretty { color, truecolor }))
+            .init();
     }
+}
+
+/// Updates the active log filter at runtime (SIGHUP hot reload).
+pub fn reload_level(level: &str) -> Result<(), String> {
+    let Some(handle) = RELOAD_HANDLE.get() else {
+        return Err("logger has not been initialised yet".into());
+    };
+    let filter = EnvFilter::try_new(level).map_err(|error| format!("invalid log level {level:?}: {error}"))?;
+    handle
+        .reload(filter)
+        .map_err(|error| format!("could not install log level {level:?}: {error}"))
 }
 
 fn interactive_logs_enabled() -> bool {
@@ -526,7 +567,6 @@ mod tests {
     use super::*;
     use indicatif::InMemoryTerm;
     use std::sync::Mutex;
-    use tracing_subscriber::prelude::*;
 
     fn terminal(rows: u16, cols: u16) -> (InteractiveOutput, InMemoryTerm) {
         let term = InMemoryTerm::new(rows, cols);

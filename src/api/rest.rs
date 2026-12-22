@@ -9,8 +9,8 @@ use crate::{
 };
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
-    response::Html,
+    http::{header, StatusCode},
+    response::{Html, IntoResponse, Response},
     Json,
 };
 use serde::Deserialize;
@@ -139,6 +139,173 @@ pub async fn stats(State(state): State<Arc<AppState>>) -> Json<Value> {
             "history": traffic_history
         }
     }))
+}
+
+/// GET /healthz: concise, secret-free readiness and diagnostics endpoint.
+pub async fn healthz(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let tools = if state.config.audio.enabled {
+        crate::tools::check_tools(&state.config.audio, false).await
+    } else {
+        Vec::new()
+    };
+    let tools_ok = tools.iter().all(|tool| tool.ok);
+    let tracks = state.youtube.cache_stats();
+    let metadata = state.spotify.metadata_cache_stats();
+    let (resolved, failed, free_slots) = state.youtube.resolution_stats();
+    let yt_auth = state.youtube.auth();
+    let yt_configured = yt_auth.is_configured();
+    let proxy_pool = yt_auth.proxy_pool();
+    let proxy_configured = proxy_pool.has_proxies();
+    let proxy_health = proxy_pool.snapshot();
+    let degraded = (state.config.audio.enabled && !tools_ok)
+        || state.youtube.breaker_open()
+        || state
+            .last_upstream_error
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|(_, _, at)| at.elapsed().as_secs() < 300))
+            .unwrap_or(false);
+    let cache_warm = tracks.entries > 0 || metadata.entries > 0 || resolved > 0;
+    Json(json!({
+        "status": if degraded { "degraded" } else { "ok" },
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptimeSeconds": state.started_at.elapsed().as_secs(),
+        "auth": {
+            "lavalinkPasswordChanged": state.config.server.password != crate::config::DEFAULT_PASSWORD,
+            "youtube": {
+                "enabled": state.config.sources.youtube.enabled,
+                "sessionAuthConfigured": yt_configured,
+                "oauthConfigured": yt_auth.oauth_configured(),
+                "cookiesConfigured": yt_auth.cookies_configured(),
+                "proxies": if proxy_configured { proxy_health.len() } else { 0 },
+                "proxiesConfigured": proxy_configured,
+            },
+            "spotify": {
+                "enabled": state.config.sources.spotify.enabled,
+                "auth": crate::sources::spotify::describe_auth(&state.config.sources.spotify),
+            },
+        },
+        "tools": tools.iter().map(|tool| tool.to_json()).collect::<Vec<_>>(),
+        "toolsReady": tools_ok,
+        "cache": {
+            "warm": cache_warm,
+            "metadataEntries": metadata.entries,
+            "trackEntries": tracks.entries,
+            "resolved": resolved,
+            "failed": failed,
+            "freeSlots": free_slots,
+            "breakerOpen": state.youtube.breaker_open(),
+            "disk": state.config.cache.disk,
+            "diskPath": if state.config.cache.disk { Some(state.config.cache.disk_path.as_str()) } else { None },
+        },
+        "proxyHealth": proxy_health,
+        "rateLimit": state.rate_limiter.stats_json(),
+        "lastUpstreamError": state.upstream_error_json(),
+    }))
+}
+
+fn prometheus_escape(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+fn metric_line(out: &mut String, name: &str, labels: &[(&str, String)], value: f64) {
+    out.push_str(name);
+    if !labels.is_empty() {
+        out.push('{');
+        for (index, (key, value)) in labels.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(key);
+            out.push_str("=\"");
+            out.push_str(&prometheus_escape(value));
+            out.push('"');
+        }
+        out.push('}');
+    }
+    out.push(' ');
+    out.push_str(&format!("{value}\n"));
+}
+
+fn cache_metrics(out: &mut String, prefix: &str, stats: &CacheStats) {
+    metric_line(out, &format!("whimslink_cache_entries{{scope=\"{prefix}\"}}"), &[], stats.entries as f64);
+    metric_line(out, &format!("whimslink_cache_hits{{scope=\"{prefix}\"}}"), &[], stats.hits as f64);
+    metric_line(out, &format!("whimslink_cache_misses{{scope=\"{prefix}\"}}"), &[], stats.misses as f64);
+    metric_line(out, &format!("whimslink_cache_evictions{{scope=\"{prefix}\"}}"), &[], stats.evictions as f64);
+}
+
+/// GET /metrics: Prometheus text exposition.
+pub async fn metrics(State(state): State<Arc<AppState>>) -> Response {
+    let mut out = String::new();
+    out.push_str("# HELP whimslink_up 1 when the node is serving requests.\n");
+    out.push_str("# TYPE whimslink_up gauge\n");
+    metric_line(&mut out, "whimslink_up", &[], 1.0);
+    metric_line(&mut out, "whimslink_uptime_seconds", &[], state.started_at.elapsed().as_secs_f64());
+    let players = state.players.len() as f64;
+    let playing = state.players.playing_len() as f64;
+    out.push_str("# TYPE whimslink_players gauge\n");
+    metric_line(&mut out, "whimslink_players", &[], players);
+    metric_line(&mut out, "whimslink_players_playing", &[], playing);
+    let system = state.metrics.snapshot();
+    out.push_str("# TYPE whimslink_memory_bytes gauge\n");
+    metric_line(&mut out, "whimslink_memory_process_resident_bytes", &[], system.process_resident_memory as f64);
+    metric_line(&mut out, "whimslink_memory_process_virtual_bytes", &[], system.process_virtual_memory as f64);
+    metric_line(&mut out, "whimslink_memory_system_total_bytes", &[], system.system_memory_total as f64);
+    metric_line(&mut out, "whimslink_memory_system_used_bytes", &[], system.system_memory_used as f64);
+    metric_line(&mut out, "whimslink_cpu_system_percent", &[], system.system_cpu_usage as f64);
+    metric_line(&mut out, "whimslink_cpu_process_percent", &[], system.process_cpu_usage as f64);
+    let metadata = state.spotify.metadata_cache_stats();
+    let isrc = state.spotify.isrc_cache_stats();
+    let tracks = state.youtube.cache_stats();
+    let misses = state.youtube.miss_stats();
+    out.push_str("# TYPE whimslink_cache_entries gauge\n");
+    cache_metrics(&mut out, "metadata", &metadata);
+    cache_metrics(&mut out, "isrc", &isrc);
+    cache_metrics(&mut out, "tracks", &tracks);
+    cache_metrics(&mut out, "misses", &misses);
+    let (resolved, failed, free_slots) = state.youtube.resolution_stats();
+    out.push_str("# TYPE whimslink_resolve_total counter\n");
+    metric_line(&mut out, "whimslink_resolve_resolved_total", &[], resolved as f64);
+    metric_line(&mut out, "whimslink_resolve_failed_total", &[], failed as f64);
+    out.push_str("# TYPE whimslink_resolve_free_slots gauge\n");
+    metric_line(&mut out, "whimslink_resolve_free_slots", &[], free_slots as f64);
+    metric_line(&mut out, "whimslink_resolve_breaker_open", &[], if state.youtube.breaker_open() { 1.0 } else { 0.0 });
+    let rate = state.rate_limiter.stats_json();
+    if let Some(object) = rate.as_object() {
+        out.push_str("# TYPE whimslink_rate_limit_requests_total counter\n");
+        metric_line(&mut out, "whimslink_rate_limit_allowed_total", &[], object.get("allowed").and_then(Value::as_f64).unwrap_or(0.0));
+        metric_line(&mut out, "whimslink_rate_limit_blocked_total", &[], object.get("blocked").and_then(Value::as_f64).unwrap_or(0.0));
+        metric_line(&mut out, "whimslink_rate_limit_concurrency_blocked_total", &[], object.get("concurrencyBlocked").and_then(Value::as_f64).unwrap_or(0.0));
+        metric_line(&mut out, "whimslink_rate_limit_in_flight", &[], object.get("inFlight").and_then(Value::as_f64).unwrap_or(0.0));
+    }
+    let network = state.network.snapshot();
+    if let Some(entry) = network.last() {
+        if let Some(value) = entry.download_mbps {
+            metric_line(&mut out, "whimslink_network_download_mbps", &[], value);
+        }
+        if let Some(value) = entry.upload_mbps {
+            metric_line(&mut out, "whimslink_network_upload_mbps", &[], value);
+        }
+        if let Some(value) = entry.latency_ms {
+            metric_line(&mut out, "whimslink_network_latency_ms", &[], value);
+        }
+    }
+    let proxies = state.youtube.auth().proxy_pool().snapshot();
+    for proxy in &proxies {
+        let labels = [("proxy", proxy.label.clone())];
+        metric_line(&mut out, "whimslink_proxy_failures", &labels, proxy.failures as f64);
+        metric_line(&mut out, "whimslink_proxy_failures_total", &labels, proxy.total_failures as f64);
+        metric_line(&mut out, "whimslink_proxy_successes_total", &labels, proxy.successes as f64);
+        metric_line(&mut out, "whimslink_proxy_cooldown_ms", &labels, proxy.cooldown_ms as f64);
+    }
+    (
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        out,
+    )
+        .into_response()
 }
 
 pub async fn get_players(
@@ -359,6 +526,7 @@ pub async fn update_player(
                         state.players.resolve(&key, (*resolved).clone());
                     }
                     Err(error) => {
+                        state.record_upstream_error("resolve", &error);
                         debug!(
                             tag = "player",
                             "Could not resolve guild {guild} track: {error}"
@@ -366,6 +534,32 @@ pub async fn update_player(
                     }
                 }
             });
+        }
+    }
+
+    // Warm the next queued track's audio metadata while the current one plays,
+    // so gapless/crossfade starts do not wait for a fresh upstream lookup.
+    if state.config.player.prefetch_next {
+        if let Some(next) = player.next_track.clone() {
+            if matches!(next.track.source_name.as_str(), "spotify" | "deezer")
+                && !is_resolved_audio(&next.track)
+            {
+                let state = state.clone();
+                let guild = guild_id.clone();
+                tokio::spawn(async move {
+                    match state.youtube.resolve_spotify_track(&next.track).await {
+                        Ok(resolved) => debug!(
+                            tag = "player",
+                            "Prefetched next track for guild {guild} \"{}\" -> {}.",
+                            next.track.title, resolved.identifier
+                        ),
+                        Err(error) => debug!(
+                            tag = "player",
+                            "Could not prefetch next track for guild {guild}: {error}"
+                        ),
+                    }
+                });
+            }
         }
     }
 
@@ -481,6 +675,126 @@ pub async fn load_tracks(
     Json(window_result(result, offset, limit))
 }
 
+/// POST /v4/loadtracks with a JSON body such as `{"identifier": "..."}`.
+pub async fn load_tracks_post(
+    State(state): State<Arc<AppState>>,
+    Query(mut q): Query<HashMap<String, String>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    merge_load_body(&mut q, &body);
+    let offset = q
+        .get("offset")
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(state.config.resolve.max_limit);
+    let limit = q
+        .get("limit")
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .map(|value| value.clamp(1, state.config.resolve.max_limit.max(1)));
+    let Json(result) = load_tracks_inner(state, q).await;
+    Json(window_result(result, offset, limit))
+}
+
+fn merge_load_body(q: &mut HashMap<String, String>, body: &Value) {
+    let Some(object) = body.as_object() else { return };
+    for key in ["identifier", "url", "query"] {
+        if let Some(value) = object.get(key).and_then(Value::as_str) {
+            if !value.trim().is_empty() {
+                q.insert("identifier".into(), value.to_string());
+                break;
+            }
+        }
+    }
+    for key in ["limit", "offset"] {
+        if let Some(value) = object.get(key).and_then(Value::as_u64) {
+            q.insert(key.into(), value.to_string());
+        }
+    }
+    if object.get("eager").and_then(Value::as_bool) == Some(true)
+        || object.get("resolve").and_then(Value::as_bool) == Some(true)
+        || object.get("resolve").and_then(Value::as_str) == Some("audio")
+    {
+        q.insert("eager".into(), "true".into());
+    }
+    if object.get("refresh").and_then(Value::as_bool) == Some(true) {
+        q.insert("refresh".into(), "true".into());
+    }
+}
+
+fn direct_stream_track(identifier: &str) -> Option<Track> {
+    let trimmed = identifier.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    let lower = trimmed.to_ascii_lowercase();
+    // Known media services should go through their normal loaders.
+    if lower.contains("youtube.com")
+        || lower.contains("youtu.be")
+        || lower.contains("soundcloud.com")
+        || lower.contains("bandcamp.com")
+        || lower.contains("deezer.com")
+        || lower.contains("audiomack.com")
+        || lower.contains("spotify.com")
+    {
+        return None;
+    }
+    let filename = parsed
+        .path_segments()
+        .and_then(|segments| segments.filter(|part| !part.is_empty()).last())
+        .unwrap_or("Direct stream");
+    Some(Track {
+        identifier: trimmed.to_string(),
+        title: filename.to_string(),
+        author: parsed.host_str().unwrap_or("Direct stream").to_string(),
+        length: crate::sources::track::STREAM_LENGTH,
+        is_stream: true,
+        uri: Some(trimmed.to_string()),
+        artwork_url: None,
+        isrc: None,
+        source_name: "http".into(),
+    })
+}
+
+/// GET /v4/loadstream?identifier=<url-or-search>. Direct HTTP(S) URLs become
+/// a playable stream track; all known source identifiers delegate to loadtracks.
+pub async fn load_stream(
+    State(state): State<Arc<AppState>>,
+    Query(mut q): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    let identifier = q
+        .get("identifier")
+        .or_else(|| q.get("url"))
+        .cloned()
+        .unwrap_or_default();
+    if let Some(track) = direct_stream_track(&identifier) {
+        return Json(json!({ "loadType": "track", "data": track.to_json() }));
+    }
+    q.insert("identifier".into(), identifier);
+    let Json(result) = load_tracks_inner(state, q).await;
+    Json(result)
+}
+
+/// POST /v4/loadstream with JSON `{"identifier": "..."}` or query params.
+pub async fn load_stream_post(
+    State(state): State<Arc<AppState>>,
+    Query(mut q): Query<HashMap<String, String>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    merge_load_body(&mut q, &body);
+    let identifier = q
+        .get("identifier")
+        .or_else(|| q.get("url"))
+        .cloned()
+        .unwrap_or_default();
+    if let Some(track) = direct_stream_track(&identifier) {
+        return Json(json!({ "loadType": "track", "data": track.to_json() }));
+    }
+    q.insert("identifier".into(), identifier);
+    let Json(result) = load_tracks_inner(state, q).await;
+    Json(result)
+}
+
 /// Keeps `limit` tracks starting at `offset` and annotates playlists with
 /// what is left.
 fn window_result(mut result: Value, offset: usize, limit: Option<usize>) -> Value {
@@ -530,12 +844,37 @@ fn window_result(mut result: Value, offset: usize, limit: Option<usize>) -> Valu
     result
 }
 
+/// Parses `ytsearch5:query` style numbered search prefixes. Returns the
+/// normalised identifier (`ytsearch:query`) and an optional implicit limit.
+fn normalize_search_prefix(identifier: &str) -> (String, Option<usize>) {
+    let lower = identifier.to_ascii_lowercase();
+    for prefix in [
+        "ytsearch", "ytmsearch", "spsearch", "scsearch", "dzsearch", "bcsearch", "admsearch",
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                let tail = &identifier[prefix.len() + digits.len()..];
+                let tail = tail.strip_prefix(':').unwrap_or(tail);
+                let count = digits.parse::<usize>().ok().filter(|n| *n > 0);
+                return (format!("{prefix}:{tail}"), count);
+            }
+        }
+    }
+    if lower.starts_with("amsearch") {
+        let rest = identifier["amsearch".len()..].trim_start_matches(':');
+        return (format!("admsearch:{rest}"), None);
+    }
+    (identifier.to_string(), None)
+}
+
 async fn load_tracks_inner(state: Arc<AppState>, q: HashMap<String, String>) -> Json<Value> {
     // Strip control characters and cap the length so a crafted identifier can't forge log lines.
-    let id: String = q
+    let raw_id: String = q
         .get("identifier")
         .map(|s| s.chars().filter(|c| !c.is_control()).take(200).collect())
         .unwrap_or_default();
+    let (id, prefix_limit) = normalize_search_prefix(&raw_id);
     let max_limit = state.config.resolve.max_limit.max(1);
     let offset = q
         .get("offset")
@@ -544,9 +883,11 @@ async fn load_tracks_inner(state: Arc<AppState>, q: HashMap<String, String>) -> 
         .min(max_limit);
     // The sources load from the start, so they fetch offset + limit tracks and
     // the wrapper above cuts the window out.
-    let limit = q
+    let requested_limit = q
         .get("limit")
         .and_then(|value| value.trim().parse::<usize>().ok())
+        .or(prefix_limit);
+    let limit = requested_limit
         .map(|value| value.clamp(1, max_limit))
         .map(|value| value.saturating_add(offset).min(max_limit))
         .or((offset > 0).then_some(max_limit));
@@ -564,6 +905,7 @@ async fn load_tracks_inner(state: Arc<AppState>, q: HashMap<String, String>) -> 
                 Ok(data) => data,
                 Err(error) => {
                     tracing::warn!(tag = "load", "Spotify load failed: {error}");
+                    state.record_upstream_error("spotify", &error);
                     json!({
                         "loadType": "error",
                         "data": {
@@ -580,10 +922,25 @@ async fn load_tracks_inner(state: Arc<AppState>, q: HashMap<String, String>) -> 
     let load_limit = limit.unwrap_or(crate::sources::common::DEFAULT_LIMIT);
     if crate::sources::youtube::load::matches(&id) {
         info!(tag = "load", "Loading YouTube identifier.");
-        return Json(state.youtube.load(&id, load_limit).await);
+        let result = state.youtube.load(&id, load_limit).await;
+        if let Some(message) = result
+            .pointer("/data/message")
+            .and_then(Value::as_str)
+            .filter(|_| result["loadType"].as_str() == Some("error"))
+        {
+            state.record_upstream_error("youtube", message);
+        }
+        return Json(result);
     }
     if let Some(result) = state.sources.load(&id, load_limit).await {
         info!(tag = "load", "Loaded a track source identifier.");
+        if let Some(message) = result
+            .pointer("/data/message")
+            .and_then(Value::as_str)
+            .filter(|_| result["loadType"].as_str() == Some("error"))
+        {
+            state.record_upstream_error("sources", message);
+        }
         return Json(result);
     }
 
@@ -598,6 +955,7 @@ async fn load_tracks_inner(state: Arc<AppState>, q: HashMap<String, String>) -> 
                 Ok(data) => data,
                 Err(error) => {
                     tracing::warn!(tag = "load", "Spotify search failed: {error}");
+                    state.record_upstream_error("spotify", &error);
                     json!({
                         "loadType": "error",
                         "data": {
@@ -762,6 +1120,26 @@ mod track_route_tests {
         assert_eq!(bare, wrapped);
         let decoded = Track::decode(&bare.encode()).unwrap();
         assert_eq!(decoded, bare);
+    }
+
+    #[test]
+    fn numbered_search_prefixes_are_normalized() {
+        assert_eq!(normalize_search_prefix("ytsearch5:daft punk"), ("ytsearch:daft punk".into(), Some(5)));
+        assert_eq!(normalize_search_prefix("ytmsearch:daft punk"), ("ytmsearch:daft punk".into(), None));
+        assert_eq!(normalize_search_prefix("spsearch10:bohemian"), ("spsearch:bohemian".into(), Some(10)));
+        assert_eq!(normalize_search_prefix("amsearch:drake"), ("admsearch:drake".into(), None));
+        assert_eq!(normalize_search_prefix("https://example.com/a.mp3"), ("https://example.com/a.mp3".into(), None));
+    }
+
+    #[test]
+    fn loadstream_builds_a_direct_track_for_plain_http_urls() {
+        let track = direct_stream_track("https://cdn.example.com/audio/song.opus").unwrap();
+        assert_eq!(track.source_name, "http");
+        assert!(track.is_stream);
+        assert_eq!(track.title, "song.opus");
+        assert_eq!(track.author, "cdn.example.com");
+        assert!(direct_stream_track("https://www.youtube.com/watch?v=abc").is_none());
+        assert!(direct_stream_track("ytsearch:hello").is_none());
     }
 
     #[test]

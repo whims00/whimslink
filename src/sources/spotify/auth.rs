@@ -31,7 +31,6 @@ const SECRETS_URL: &str =
 const WEB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
      (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36";
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_REQUEST_ATTEMPTS: usize = 3;
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
@@ -155,16 +154,21 @@ struct AuthInner {
 }
 
 impl SpotifyAuth {
+    #[cfg(test)]
     pub fn new(settings: AuthSettings) -> Result<Self, reqwest::Error> {
-        let client = Client::builder().timeout(REQUEST_TIMEOUT).build()?;
-        Ok(Self {
+        let client = crate::http::client(Duration::from_secs(15), false);
+        Ok(Self::new_with_client(settings, client))
+    }
+
+    pub fn new_with_client(settings: AuthSettings, client: Client) -> Self {
+        Self {
             inner: Arc::new(AuthInner {
                 client,
                 settings,
                 state: Mutex::new(AuthState::default()),
                 refresh: Mutex::new(()),
             }),
-        })
+        }
     }
 
     /// Returns a valid token from the highest-priority provider that is not in

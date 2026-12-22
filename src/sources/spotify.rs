@@ -43,6 +43,7 @@ pub struct SpotifySource {
     pub(super) isrc_flights: Arc<SingleFlight<Option<String>>>,
     settings: ResolveSettings,
     prefetch_slot: Arc<Semaphore>,
+    proxy_pool: crate::http::ProxyPool,
 }
 
 /// Resolution behaviour copied out of the config so request handlers do not
@@ -68,12 +69,9 @@ impl SpotifySource {
         resolve: &ResolveConfig,
         cache: &CacheConfig,
     ) -> Result<Self, reqwest::Error> {
-        let client = Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .pool_max_idle_per_host(32)
-            .tcp_nodelay(true)
-            .build()?;
-        let auth = auth::SpotifyAuth::new(AuthSettings::from_config(config))?;
+        let proxy_pool = crate::http::ProxyPool::new(&config.proxies, REQUEST_TIMEOUT, false);
+        let client = proxy_pool.client(0);
+        let auth = auth::SpotifyAuth::new_with_client(AuthSettings::from_config(config), client.clone());
         let ttl = Duration::from_secs(cache.metadata_ttl_seconds.max(1));
         let capacity = cache.max_entries.max(1);
         Ok(Self {
@@ -95,7 +93,12 @@ impl SpotifySource {
                 isrc_concurrency: resolve.isrc_concurrency.max(1),
             },
             prefetch_slot: Arc::new(Semaphore::new(1)),
+            proxy_pool,
         })
+    }
+
+    pub fn proxy_health(&self) -> Vec<crate::http::ProxyHealth> {
+        self.proxy_pool.snapshot()
     }
 
     /// Whether collections should be returned as Spotify metadata only.

@@ -11,6 +11,13 @@ password = "change-me-to-something-long"
 # hosts where the container's own address is private and unreachable from
 # outside. Env override: WHIMSLINK_PUBLIC_HOST.
 public_host = ""
+# Public port shown in startup links when it differs from `port` (container
+# allocations, port forwards). Leave unset to use `port`.
+# public_port = 2333
+# Full public base URL shown in startup links (wins over public_host/port):
+# public_url = "https://node.example.com"
+# Env overrides: WHIMSLINK_PUBLIC_PORT / WHIMSLINK_PUBLIC_URL.
+public_url = ""
 
 [sources.youtube]
 enabled = true
@@ -38,11 +45,18 @@ android_vr_refresh_tokens = []
 # is more durable. Use a throwaway account either way.
 cookie_file = ""
 cookies = ""
+# Optional per-source HTTP(S) proxies, rotated when YouTube rejects requests
+# (LOGIN_REQUIRED, 403, rate limits). One URL per line/array item:
+# proxies = ["http://user:pass@host:8080", "socks5h://host:1080"]
+# Env: WHIMSLINK_YOUTUBE_PROXIES (comma-separated).
+proxies = []
 
 [sources.soundcloud]
 enabled = true
 # Optional. Leave empty and WhimsLink finds a client id by itself.
 client_id = ""
+# Optional proxy URLs for SoundCloud requests.
+proxies = []
 
 # Deezer only provides search and metadata. Its audio is encrypted, so tracks
 # are played from the matching YouTube upload.
@@ -71,10 +85,16 @@ client_secret = ""
 # optionally accessTokenExpirationTimestampMs).
 external_auth_enabled = false
 external_auth_url = "http://get.1lucas1apk.fun/spotify/gettoken"
+# Optional proxy URLs for Spotify API requests.
+# Env: WHIMSLINK_SPOTIFY_PROXIES.
+proxies = []
 
 [player]
 max_players = 100
 buffer_seconds = 5
+# Resolve the queued nextTrack while the current track is still playing, so
+# the next track starts faster (prefixes and cached stream metadata are ready).
+prefetch_next = true
 
 # How Spotify lookups behave. The default matches NodeLink: playlist, album,
 # artist and search results return Spotify metadata instantly and the playable
@@ -120,9 +140,17 @@ max_entries = 20000
 disk = false
 disk_path = "whimslink-cache.json"
 flush_interval_seconds = 60
+# Convenience preset for restart-heavy panels: "off", "small", "balanced",
+# "large", or "panel" (enables disk cache under cache/). Empty = use the
+# explicit disk/disk_path/flush settings above.
+disk_preset = ""
 
 [logging]
 level = "info"
+# "text" for the normal coloured console lines, or "json" for structured
+# one-object-per-line logs (JSON Lines). Also supports json = true.
+format = "text"
+json = false
 
 # Crossfade: blend the end of a track into the start of the next one. The
 # client has to send the upcoming track ahead of time as `nextTrack` in the
@@ -169,3 +197,43 @@ bitrate_kbps = 128
 start_timeout_seconds = 20
 # Extra arguments inserted before the URL passed to yt-dlp.
 ytdlp_args = []
+# Fallback chain when a source cannot resolve or stream a track. Sources are
+# tried in order. Searchable sources are used for metadata/stream fallback.
+[fallback]
+enabled = true
+sources = ["soundcloud", "bandcamp"]
+# Carry official album/artist context into fallback searches and prefer
+# album-style matches.
+mirror_official_albums = false
+
+# Highly configurable HTTP rate limiting, disabled by default. All limits,
+# windows, bursts and concurrency caps are tunable; rules match in order.
+[rate_limit]
+enabled = false
+# Default window used by rules that leave window_ms = 0.
+window_ms = 60000
+# Whole-node request cap per global_window_ms (0 disables).
+max_requests = 0
+global_window_ms = 60000
+burst = 0
+# Per client IP cap per per_ip_window_ms (0 disables).
+per_ip_max_requests = 120
+per_ip_window_ms = 60000
+per_ip_burst = 20
+# In-flight request caps (0 = unlimited).
+max_concurrent_requests = 0
+max_concurrent_per_ip = 0
+max_tracked_keys = 10000
+# Trust X-Forwarded-For / CF-Connecting-IP (only behind your own proxy).
+trust_proxy_headers = false
+exempt_paths = ["/", "/dashboard", "/healthz", "/metrics", "/version"]
+# Per-route overrides. Example:
+# [[rate_limit.rules]]
+# name = "loadtracks"
+# method = "GET"          # empty = any method
+# path_prefix = "/v4/loadtracks"
+# max_requests = 30       # 0 disables this rule
+# window_ms = 60000       # 0 uses per_ip_window_ms / window_ms
+# burst = 5
+# per_ip = true           # false applies across all clients
+rules = []
