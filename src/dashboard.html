@@ -300,7 +300,7 @@
       color: var(--muted); background: transparent; box-shadow: none;
       transition: color .18s cubic-bezier(.23,1,.32,1), background-color .18s cubic-bezier(.23,1,.32,1);
     }
-    .segmented button[aria-pressed="false"]:hover { color: var(--text); background: var(--raised); box-shadow: none; }
+    .segmented button:hover, .segmented button[aria-pressed="false"]:hover { color: var(--text); background: transparent; box-shadow: none; }
     .segmented button[aria-pressed="true"] { color: var(--text); background: transparent; box-shadow: none; }
     .segmented button:disabled, .segmented button:disabled:hover { color: var(--line-strong); background: transparent; opacity: 1; }
 
@@ -731,13 +731,14 @@
         ytAuthHideTimer = setTimeout(() => { ytAuthSlot.hidden = true; }, 400);
       }
     }
-    function positionSegmentedThumb() {
+    function positionSegmentedThumb(target) {
       if (!segmented || !segmentedThumb) return;
       const active = segmented.querySelector('button[aria-pressed="true"]');
-      if (!active || !active.offsetWidth) return;
-      segmentedThumb.style.width = `${active.offsetWidth}px`;
-      segmentedThumb.style.height = `${active.offsetHeight}px`;
-      segmentedThumb.style.transform = `translate(${active.offsetLeft}px, ${active.offsetTop}px)`;
+      const button = target || active;
+      if (!button || !button.offsetWidth) return;
+      segmentedThumb.style.width = `${button.offsetWidth}px`;
+      segmentedThumb.style.height = `${button.offsetHeight}px`;
+      segmentedThumb.style.transform = `translate(${button.offsetLeft}px, ${button.offsetTop}px)`;
       // Enable the slide transition only after the thumb has its first real
       // position, so the dashboard reveal does not animate it in from zero.
       if (!segmented.classList.contains("ready")) {
@@ -876,6 +877,20 @@
       try { localStorage.setItem("whimslink-refresh-interval", String(ms)); } catch {}
       updateRefreshControl();
       scheduleRefresh();
+    }
+    if (segmented) {
+      // The pill follows the pointer while it is inside the control, then
+      // slides back to whichever option is actually selected once it leaves.
+      segmented.addEventListener("pointerover", event => {
+        const button = event.target.closest("button[data-interval]");
+        if (button) positionSegmentedThumb(button);
+      });
+      segmented.addEventListener("pointerleave", () => positionSegmentedThumb());
+      segmented.addEventListener("focusin", event => {
+        const button = event.target.closest("button[data-interval]");
+        if (button) positionSegmentedThumb(button);
+      });
+      segmented.addEventListener("focusout", () => positionSegmentedThumb());
     }
 
     function formatBytes(bytes) {

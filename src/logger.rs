@@ -113,6 +113,50 @@ impl Pretty {
             styled
         }
     }
+
+    /// Highlights http(s) URLs inside a log message (dashboard links,
+    /// docs, etc.) in cyan, underlined, and clickable via OSC 8.
+    fn linkify_message(&self, text: &str) -> String {
+        if !self.color || !text.contains("http") {
+            return text.to_string();
+        }
+        let mut out = String::with_capacity(text.len() + 32);
+        let mut rest = text;
+        loop {
+            let Some(index) = [rest.find("http://"), rest.find("https://")]
+                .into_iter()
+                .flatten()
+                .min()
+            else {
+                out.push_str(rest);
+                break;
+            };
+            out.push_str(&rest[..index]);
+            let after = &rest[index..];
+            let end = after
+                .char_indices()
+                .find(|(_, ch)| {
+                    ch.is_whitespace() || matches!(ch, ')' | ']' | '>' | '<' | '"' | '\'')
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(after.len());
+            let raw = &after[..end];
+            let url = raw.trim_end_matches(|ch| matches!(ch, '.' | ',' | ';' | ':' | '!' | '?'));
+            let trail = &raw[url.len()..];
+            if url.len() > 8 {
+                out.push_str(&self.link(
+                    url,
+                    url,
+                    &format!("1;4;{}", self.fg(CYAN_BRIGHT)),
+                ));
+            } else {
+                out.push_str(url);
+            }
+            out.push_str(trail);
+            rest = &after[end..];
+        }
+        out
+    }
 }
 
 #[derive(Default)]
@@ -204,7 +248,7 @@ where
             self.paint(&self.fg(GRAY), &format!("[{time}]")),
             self.paint(&format!("1;{}", self.fg(tag_color)), &format!("[{tag}]")),
             self.paint(&self.fg(mark_color), mark),
-            message
+            self.linkify_message(&message)
         )?;
         if tag == "network" {
             let field = |name: &str| {
@@ -794,6 +838,35 @@ mod tests {
         assert!(!output.contains("url="), "{output:?}");
         assert!(!output.contains(" code="), "{output:?}");
         assert!(!output.contains("code_url="), "{output:?}");
+    }
+
+    #[test]
+    fn dashboard_urls_are_highlighted_and_clickable() {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(Level::DEBUG)
+            .event_format(Pretty {
+                color: true,
+                truecolor: false,
+            })
+            .with_writer(BufferWriter(bytes.clone()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                tag = "http",
+                "Dashboard available at http://127.0.0.1:2333/."
+            );
+        });
+        let output = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        assert!(
+            output.contains("\x1b]8;;http://127.0.0.1:2333/\x1b"),
+            "{output:?}"
+        );
+        // Punctuation after the URL stays outside the link.
+        assert!(
+            output.contains("\x1b[1;4;96mhttp://127.0.0.1:2333/\x1b[0m\x1b]8;;\x1b\\."),
+            "{output:?}"
+        );
     }
 
     #[test]
