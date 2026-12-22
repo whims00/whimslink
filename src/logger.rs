@@ -102,6 +102,17 @@ impl Pretty {
             text.to_string()
         }
     }
+
+    /// Clickable terminal hyperlink (OSC 8). Terminals show the underline on
+    /// hover, the same as auto-detected links; plain output has no escapes.
+    fn link(&self, target: &str, text: &str, params: &str) -> String {
+        let styled = self.paint(params, text);
+        if self.color && !target.is_empty() {
+            format!("\x1b]8;;{target}\x1b\\{styled}\x1b]8;;\x1b\\")
+        } else {
+            styled
+        }
+    }
 }
 
 #[derive(Default)]
@@ -252,19 +263,28 @@ where
             };
             let url = field("url");
             let code = field("code");
+            let code_url = field("code_url").or(url);
             if url.is_some() || code.is_some() {
                 if let Some(url) = url {
                     write!(
                         w,
                         " {}",
-                        self.paint(&format!("1;4;{}", self.fg(CYAN_BRIGHT)), url)
+                        self.link(
+                            url,
+                            url,
+                            &format!("1;4;{}", self.fg(CYAN_BRIGHT))
+                        )
                     )?;
                 }
                 if let Some(code) = code {
                     write!(
                         w,
                         " {}",
-                        self.paint(&format!("1;{}", self.fg(YELLOW_BRIGHT)), code)
+                        self.link(
+                            code_url.unwrap_or(""),
+                            code,
+                            &format!("1;{}", self.fg(YELLOW_BRIGHT))
+                        )
                     )?;
                 }
                 return writeln!(w);
@@ -748,13 +768,23 @@ mod tests {
                 url = "https://www.google.com/device",
                 "Open this link:"
             );
-            tracing::info!(tag = "auth", code = "RPC-ZLZ-CVM", "Enter this code:");
+            tracing::info!(
+                tag = "auth",
+                code = "RPC-ZLZ-CVM",
+                code_url = "https://www.google.com/device?user_code=RPC-ZLZ-CVM",
+                "Enter this code:"
+            );
         });
         let output = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
-        assert!(output.contains("Open this link: \x1b[1;4;96mhttps://www.google.com/device\x1b[0m"), "{output:?}");
-        assert!(output.contains("Enter this code: \x1b[1;93mRPC-ZLZ-CVM\x1b[0m"), "{output:?}");
+        assert!(output.contains("Open this link: "), "{output:?}");
+        assert!(output.contains("\x1b]8;;https://www.google.com/device\x1b"), "{output:?}");
+        assert!(output.contains("\x1b[1;4;96mhttps://www.google.com/device\x1b[0m"), "{output:?}");
+        assert!(output.contains("Enter this code: "), "{output:?}");
+        assert!(output.contains("\x1b]8;;https://www.google.com/device?user_code=RPC-ZLZ-CVM\x1b"), "{output:?}");
+        assert!(output.contains("\x1b[1;93mRPC-ZLZ-CVM\x1b[0m"), "{output:?}");
         assert!(!output.contains("url="), "{output:?}");
-        assert!(!output.contains("code="), "{output:?}");
+        assert!(!output.contains(" code="), "{output:?}");
+        assert!(!output.contains("code_url="), "{output:?}");
     }
 
     #[test]

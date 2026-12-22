@@ -1265,10 +1265,16 @@ async fn auto_login(auth: &Arc<YtAuth>) -> Result<(), String> {
     let flow = begin_device_flow(&http, kind).await?;
     let link = flow.verification_url.as_str();
     let code = flow.user_code.as_str();
+    let code_url = format!("{link}?user_code={code}");
     let minutes = flow.expires_in.div_ceil(60);
     warn!(tag = "auth", "YouTube sign-in required (one-time setup).");
     info!(tag = "auth", url = link, "Open this link:");
-    info!(tag = "auth", code = code, "Enter this code:");
+    info!(
+        tag = "auth",
+        code = code,
+        code_url = code_url.as_str(),
+        "Enter this code:"
+    );
     warn!(
         tag = "auth",
         "Use a burner Google account, never your main one."
