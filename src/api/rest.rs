@@ -137,6 +137,13 @@ pub async fn stats(State(state): State<Arc<AppState>>) -> Json<Value> {
             "downloadMbps": latest_traffic.map(|entry| entry.download_mbps),
             "uploadMbps": latest_traffic.map(|entry| entry.upload_mbps),
             "history": traffic_history
+        },
+        "youtubeAuth": {
+            "enabled": state.config.sources.youtube.enabled,
+            "configured": state.youtube.auth().is_configured(),
+            "oauthConfigured": state.youtube.auth().oauth_configured(),
+            "cookiesConfigured": state.youtube.auth().cookies_configured(),
+            "prompt": state.youtube.auth().login_prompt_json()
         }
     }))
 }

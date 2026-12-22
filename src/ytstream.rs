@@ -289,11 +289,19 @@ struct YtAuthShared {
     pool: ProxyPool,
 }
 
+struct LoginPrompt {
+    url: String,
+    code: String,
+    code_url: String,
+    expires_at: Instant,
+}
+
 pub struct YtAuth {
     tv: OAuthClient,
     android_vr: OAuthClient,
     shared: std::sync::RwLock<YtAuthShared>,
     login_running: AtomicBool,
+    login_prompt: std::sync::RwLock<Option<LoginPrompt>>,
 }
 
 impl Default for YtAuth {
@@ -358,6 +366,7 @@ impl YtAuth {
             android_vr: OAuthClient::new(OAuthKind::AndroidVr),
             shared: std::sync::RwLock::new(shared_from_config(config)),
             login_running: AtomicBool::new(false),
+            login_prompt: std::sync::RwLock::new(None),
         }
     }
 
@@ -434,7 +443,9 @@ impl YtAuth {
         }
         let auth = self.clone();
         tokio::spawn(async move {
-            if let Err(error) = auto_login(&auth).await {
+            let outcome = auto_login(&auth).await;
+            auth.set_login_prompt(None);
+            if let Err(error) = outcome {
                 warn!(
                     tag = "auth",
                     "YouTube sign-in did NOT complete: {error}. A new link and code will appear the next time a track is played."
@@ -450,6 +461,32 @@ impl YtAuth {
             .unwrap_or_else(|e| e.into_inner())
             .cookie_header
             .is_some()
+    }
+
+    fn set_login_prompt(&self, prompt: Option<LoginPrompt>) {
+        *self
+            .login_prompt
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = prompt;
+    }
+
+    /// The active device-code prompt for the dashboard, if sign-in is pending.
+    pub fn login_prompt_json(&self) -> Option<Value> {
+        let prompt = self
+            .login_prompt
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let prompt = prompt.as_ref()?;
+        let remaining = prompt
+            .expires_at
+            .checked_duration_since(Instant::now())?
+            .as_secs();
+        Some(json!({
+            "url": prompt.url,
+            "code": prompt.code,
+            "codeUrl": prompt.code_url,
+            "expiresInSeconds": remaining,
+        }))
     }
 
     pub fn proxy_pool(&self) -> ProxyPool {
@@ -1267,6 +1304,12 @@ async fn auto_login(auth: &Arc<YtAuth>) -> Result<(), String> {
     let code = flow.user_code.as_str();
     let code_url = format!("{link}?user_code={code}");
     let minutes = flow.expires_in.div_ceil(60);
+    auth.set_login_prompt(Some(LoginPrompt {
+        url: link.to_string(),
+        code: code.to_string(),
+        code_url: code_url.clone(),
+        expires_at: Instant::now() + Duration::from_secs(flow.expires_in),
+    }));
     warn!(tag = "auth", "YouTube sign-in required (one-time setup).");
     info!(tag = "auth", url = link, "Open this link:");
     info!(

@@ -304,6 +304,31 @@
     .card-surface:hover { border-color: var(--line-strong); }
     .sheet { background: var(--surface); border: 1px solid var(--line); border-radius: .5rem; }
 
+    /* YouTube sign-in notice: same card language, amber accent for action needed. */
+    .auth-banner {
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; flex-wrap: wrap;
+      padding: .875rem 1rem;
+      border-color: color-mix(in srgb, #f59e0b 34%, var(--line));
+      background: linear-gradient(180deg, rgb(245 158 11 / .07), rgb(245 158 11 / .025)), var(--surface);
+    }
+    .auth-banner[hidden] { display: none; }
+    .auth-main { min-width: 0; display: flex; flex-direction: column; gap: .25rem; }
+    .auth-title { display: flex; align-items: center; gap: .5rem; color: var(--text); font-size: .875rem; font-weight: 600; letter-spacing: -.02em; }
+    .auth-dot { width: .4375rem; height: .4375rem; border-radius: .125rem; background: #f59e0b; box-shadow: 0 0 8px rgb(245 158 11 / .55); }
+    .auth-desc { margin: 0; color: var(--muted); font-size: .8125rem; letter-spacing: -.01em; }
+    .auth-actions { display: flex; align-items: center; gap: .875rem; flex-wrap: wrap; margin-top: .375rem; }
+    .auth-link { color: var(--brand-ink); font-size: .8125rem; font-weight: 500; text-decoration: none; }
+    .auth-link:hover { text-decoration: underline; text-underline-offset: 2px; }
+    .auth-code-line { display: inline-flex; align-items: center; gap: .375rem; color: var(--muted); font-size: .8125rem; }
+    .auth-code {
+      color: #d97706; font: 600 .875rem/1.4 var(--mono); letter-spacing: .04em;
+      cursor: pointer; border-radius: .125rem; text-decoration: none;
+    }
+    html.dark .auth-code { color: #fbbf24; }
+    .auth-code:hover { text-decoration: underline; text-underline-offset: 3px; }
+    .auth-code:focus-visible { outline: 2px solid #f59e0b; outline-offset: 3px; }
+    .auth-expiry { margin: .125rem 0 0; color: var(--faint); font-size: .75rem; letter-spacing: -.01em; }
+
 
     .charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
     /* Charts keep a usable height at any window size; the page scrolls instead. */
@@ -383,6 +408,18 @@
       /* room to scroll the last row clear of the haze, like the console's fixed footer */
       main { padding-bottom: 5.25rem; }
     }
+    #toast {
+      position: fixed; right: 1rem; bottom: 1rem; z-index: 70;
+      display: inline-flex; align-items: center; gap: .5rem;
+      padding: .625rem .875rem; border-radius: .5rem;
+      color: var(--text); background: var(--surface); border: 1px solid var(--line-strong);
+      box-shadow: 0 10px 25px -5px rgb(0 0 0 / .25), 0 4px 10px -4px rgb(0 0 0 / .2);
+      font-size: .8125rem; font-weight: 500; letter-spacing: -.01em;
+      opacity: 0; transform: translateY(6px); pointer-events: none;
+      transition: opacity .15s ease, transform .15s ease;
+    }
+    #toast.show { opacity: 1; transform: translateY(0); }
+    #toast::before { content: "✔"; color: #10b981; font-weight: 700; }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { animation: none !important; transition: none !important; }
     }
@@ -484,6 +521,17 @@
         </div>
       </div>
 
+      <section id="yt-auth" class="sheet auth-banner" hidden aria-live="polite">
+        <div class="auth-main">
+          <div class="auth-title"><span class="auth-dot"></span>YouTube sign-in required</div>
+          <p class="auth-desc">Music can't play until you approve this one-time sign-in. Use a burner Google account, never your main one.</p>
+          <div class="auth-actions">
+            <a id="yt-auth-link" class="auth-link" href="https://www.google.com/device" target="_blank" rel="noopener noreferrer">Open google.com/device</a>
+            <span class="auth-code-line">Code: <span id="yt-auth-code" class="auth-code" role="button" tabindex="0" title="Click to copy code">—</span></span>
+          </div>
+          <p class="auth-expiry" id="yt-auth-expiry"></p>
+        </div>
+      </section>
 
       <div class="charts">
         <article class="sheet chart" style="--series:var(--series-1)">
@@ -530,6 +578,7 @@
       </div>
     </section>
   </main>
+  <div id="toast" role="status" aria-live="polite"></div>
   <div class="bottom-haze" aria-hidden="true"><span></span><span></span><span></span></div>
   <script>
     const login = document.querySelector("#login");
@@ -554,6 +603,52 @@
       networkCurrent: document.querySelector("#network-current"),
       networkStatus: document.querySelector("#network-status")
     };
+    const ytAuthCard = document.querySelector("#yt-auth");
+    const ytAuthLink = document.querySelector("#yt-auth-link");
+    const ytAuthCode = document.querySelector("#yt-auth-code");
+    const ytAuthExpiry = document.querySelector("#yt-auth-expiry");
+    const toast = document.querySelector("#toast");
+    let toastTimer;
+    let lastYtPrompt = null;
+    function showToast(message) {
+      toast.textContent = message;
+      toast.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toast.classList.remove("show"), 2000);
+    }
+    async function copyToClipboard(text) {
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(text);
+          return true;
+        }
+      } catch {}
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      let copied = false;
+      try { copied = document.execCommand("copy"); } catch {}
+      area.remove();
+      return copied;
+    }
+    async function copyAuthCode() {
+      const code = ytAuthCode.dataset.code;
+      if (!code) return;
+      const copied = await copyToClipboard(code);
+      showToast(copied ? "Copied code!" : "Could not copy — select it manually");
+    }
+    ytAuthCode.addEventListener("click", copyAuthCode);
+    ytAuthCode.addEventListener("keydown", event => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        copyAuthCode();
+      }
+    });
+
     const chartTheme = dark => dark
       ? { text: "#737373", grid: "#262626", axis: "#3f3f46", dot: "#171717" }
       : { text: "#737373", grid: "#ececec", axis: "#d4d4d4", dot: "#ffffff" };
@@ -882,6 +977,29 @@
           : mode;
         els.resolved.textContent = stats.resolve?.resolved ?? 0;
         els.failed.textContent = stats.resolve?.failed ?? 0;
+        const ytAuth = stats.youtubeAuth || {};
+        const ytPrompt = ytAuth.prompt;
+        if (ytAuth.enabled && ytPrompt) {
+          ytAuthCard.hidden = false;
+          const authUrl = ytPrompt.url || "https://www.google.com/device";
+          ytAuthLink.href = authUrl;
+          ytAuthLink.textContent = `Open ${authUrl.replace(/^https?:\/\//, "")}`;
+          ytAuthCode.textContent = ytPrompt.code || "—";
+          ytAuthCode.dataset.code = ytPrompt.code || "";
+          const expires = Number(ytPrompt.expiresInSeconds);
+          ytAuthExpiry.textContent = Number.isFinite(expires)
+            ? `Waiting for approval — code expires in ${Math.max(1, Math.ceil(expires / 60))} min.`
+            : "Waiting for approval...";
+          lastYtPrompt = ytPrompt.code || "pending";
+        } else {
+          ytAuthCard.hidden = true;
+          if (lastYtPrompt) {
+            showToast(ytAuth.oauthConfigured || ytAuth.configured
+              ? "YouTube sign-in complete!"
+              : "Sign-in code expired — play a track for a new one");
+            lastYtPrompt = null;
+          }
+        }
         const network = stats.network || {};
         const traffic = stats.traffic || {};
         const download = Number.isFinite(traffic.downloadMbps) ? traffic.downloadMbps : null;
