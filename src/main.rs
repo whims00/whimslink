@@ -3,6 +3,7 @@ mod api;
 mod cache;
 mod config;
 mod http;
+mod launcher_update;
 mod logger;
 mod metrics;
 mod network;
@@ -130,6 +131,12 @@ pub(crate) fn install_session_cleanup(state: &Arc<AppState>) {
 async fn main() {
     // CLI subcommands run without starting the server.
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Detached helper spawned by launcher_update's Windows handoff: wait
+    // for the old launcher to exit, then start the new index.js. Not a
+    // server, and it must never reach the bootstrap check below.
+    if args.first().map(String::as_str) == Some(launcher_update::RELAUNCH_ARG) {
+        launcher_update::run_relaunch_helper(&args[1..]).await;
+    }
     if let Some(command) = args.first().map(String::as_str) {
         match command {
             "get-oauth-token" => {
@@ -253,6 +260,10 @@ async fn main() {
         "whimslink {} starting.",
         VERSION
     );
+
+    // Very old launchers cannot update index.js themselves; the binary can.
+    // One silent background check per startup (see launcher_update.rs).
+    launcher_update::spawn_background_check();
 
     if created {
         warn!(

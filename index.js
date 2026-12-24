@@ -10,6 +10,15 @@
 //      installs binary and launcher updates in place, and rolls back if a new
 //      binary crashes immediately after updating. Launcher (index.js) updates
 //      verify SHA-256, syntax-check, and replace this file then relaunch it.
+//      Routine checks are silent: nothing is logged unless an update is
+//      found, installed, or a check keeps failing differently than before.
+//
+// Very old launchers predate launcher self-update entirely, so they can never
+// fetch a new index.js themselves. For those, the whimslink binary checks on
+// startup whether the index.js next to it matches the latest release asset
+// (SHA-256 verified) and, if not, replaces it and hands that process over to
+// the new launcher (see src/launcher_update.rs). So even a first-version
+// index.js upgrades itself via its usual binary download.
 //
 // No dependencies and no package.json needed: only Node built-ins are used
 // (not even global fetch), so any reasonably modern Node works.
@@ -29,7 +38,7 @@ const path = require("path");
 const crypto = require("crypto");
 const http = require("http");
 const https = require("https");
-const { spawn } = require("child_process");
+const { spawn, execFileSync } = require("child_process");
 const vm = require("vm");
 
 const REPO = process.env.WHIMSLINK_REPO || "whims00/whimslink";
@@ -60,11 +69,61 @@ const BAD_FILE = path.join(BIN_DIR, "bad-version.txt");
 const LAUNCHER = __filename;
 const LAUNCHER_NEW = LAUNCHER + ".new";
 const LAUNCHER_OLD = LAUNCHER + ".old";
-// Skip in a git checkout so running `node index.js` locally never overwrites
-// uncommitted launcher changes with the latest release asset.
+// In a git checkout, protect uncommitted launcher changes: only self-update
+// when index.js is clean in git AND bin/version.txt exists (i.e. this folder
+// has actually been installed/used as a server, not a fresh clone being run
+// for development). On a normal server folder there is no .git, so updates
+// always run. If git is unavailable or errors, treat the file as dirty and
+// skip — the old fail-safe behaviour.
+function gitLauncherDirty() {
+  if (!fs.existsSync(path.join(ROOT, ".git"))) return false;
+  if (!fs.existsSync(path.join(ROOT, "bin", "version.txt"))) return true;
+  try {
+    const out = execFileSync("git", ["-C", ROOT, "status", "--porcelain", "--", "index.js"], { encoding: "utf8" });
+    return out.trim().length > 0;
+  } catch { return true; }
+}
 const UPDATE_LAUNCHER = AUTO_UPDATE
   && process.env.WHIMSLINK_UPDATE_LAUNCHER !== "false"
-  && !fs.existsSync(path.join(ROOT, ".git"));
+  && !gitLauncherDirty();
+
+// Single-instance lock, so the binary-bootstrapped handoff (or a host that
+// restarts `node index.js` at the same moment) can never leave two launchers
+// supervising two binaries. A launcher started by another launcher (the
+// WHIMSLINK_LAUNCHER_CHILD marker, stripped again before spawning the
+// binary) inherits the parent's lock instead of taking its own.
+const LAUNCHER_LOCK = path.join(BIN_DIR, "launcher.lock");
+const INHERITED_LAUNCHER = process.env.WHIMSLINK_LAUNCHER_CHILD === "1";
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; }
+}
+function acquireLauncherLock() {
+  if (process.env.WHIMSLINK_LAUNCHER_LOCK === "false") return true;
+  if (INHERITED_LAUNCHER) {
+    // Inherit the parent's lock, but record OUR pid as the serving launcher
+    // so a stray second start still sees a live owner and exits.
+    try { fs.mkdirSync(BIN_DIR, { recursive: true }); fs.writeFileSync(LAUNCHER_LOCK, String(process.pid)); } catch { /* best effort */ }
+    return true;
+  }
+  try { fs.mkdirSync(BIN_DIR, { recursive: true }); } catch { return true; }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(LAUNCHER_LOCK, "wx");
+      fs.writeFileSync(fd, String(process.pid));
+      fs.closeSync(fd);
+      return true;
+    } catch (e) {
+      if (e.code !== "EEXIST") return true; // odd filesystem: never block startup
+      const pid = Number((read(LAUNCHER_LOCK) || "").split(/\s+/)[0]);
+      if (pid && pid !== process.pid && pidAlive(pid)) {
+        launcherLog.warn(`Another launcher (pid ${pid}) is already running from ${ROOT}; exiting so only one copy runs.`);
+        return false;
+      }
+      try { fs.unlinkSync(LAUNCHER_LOCK); } catch { /* retry loop handles it */ } // stale: steal
+    }
+  }
+  return true;
+}
 
 // Log lines match the binary's own logger (see src/logger.rs):
 //   [12:34:56] [update] › Checking for updates...
@@ -329,7 +388,8 @@ function relaunchLauncher(reason) {
   relaunchChild = spawn(process.execPath, [LAUNCHER, ...process.argv.slice(2)], {
     cwd: ROOT,
     stdio: "inherit",
-    env: process.env,
+    // Marker: the new launcher inherits this process's singleton lock.
+    env: { ...process.env, WHIMSLINK_LAUNCHER_CHILD: "1" },
   });
   relaunchChild.on("error", (error) => {
     launcherLog.error(`Failed to restart launcher: ${error.message}`);
@@ -343,6 +403,8 @@ function relaunchLauncher(reason) {
 // Generic Node hosts inject PORT/HOST; whimslink reads WHIMSLINK_PORT/HOST.
 function childEnv() {
   const env = { ...process.env };
+  // The marker is for launcher processes only; never pass it to the binary.
+  delete env.WHIMSLINK_LAUNCHER_CHILD;
   if (!env.WHIMSLINK_PORT && env.PORT) env.WHIMSLINK_PORT = env.PORT;
   if (!env.WHIMSLINK_HOST && env.HOST) env.WHIMSLINK_HOST = env.HOST;
   return env;
@@ -404,6 +466,11 @@ function stopChild() {
 // ---- updating ----
 let busy = false;
 let updateFatal = false;
+// Routine up-to-date checks stay silent. Failures are logged once per
+// distinct message (and again on the initial check, which is finite), so a
+// GitHub outage does not spam a line every check interval.
+let lastCheckError = "";
+let lastLauncherSkip = "";
 async function checkForUpdate(initial) {
   if (busy) return;
   busy = true;
@@ -415,10 +482,8 @@ async function checkForUpdate(initial) {
       );
     }
     const current = read(VERSION_FILE);
-    updateLog.info(
-      `Checking for updates... (current: ${current || "none installed"}, latest release of ${REPO})`
-    );
     const rel = await latestRelease();
+    lastCheckError = ""; // a successful fetch re-arms failure logging
     const tag = rel.tag_name;
     if (!tag) throw new Error("latest release has no tag");
     const title = releaseTitle(rel);
@@ -433,16 +498,16 @@ async function checkForUpdate(initial) {
       } catch (e) {
         // A broken/absent launcher asset must not stop the node binary from
         // updating or starting.
-        updateLog.warn(`Launcher update skipped: ${e.message}`);
+        if (e.message !== lastLauncherSkip) {
+          updateLog.warn(`Launcher update skipped: ${e.message}`);
+          lastLauncherSkip = e.message;
+        }
         try { fs.unlinkSync(LAUNCHER_NEW); } catch { /* nothing written */ }
       }
     }
 
     if (!binaryChanged) {
-      if (!launcherChanged) {
-        updateLog.info(`No new version available — already up to date (${title}${published}).`);
-        return;
-      }
+      if (!launcherChanged) return; // up to date: stay quiet
       updating = true;
       await stopChild();
       relaunchLauncher(`updated to ${title}`);
@@ -492,7 +557,10 @@ async function checkForUpdate(initial) {
     }
   } catch (e) {
     if (e.fatal) updateFatal = true;
-    updateLog.error(`Update failed: ${e.message}`);
+    if (initial || e.message !== lastCheckError) {
+      updateLog.error(`Update failed: ${e.message}`);
+      lastCheckError = e.message;
+    }
     try { fs.unlinkSync(BIN_NEW); } catch { /* nothing downloaded */ }
     if (updating) {
       updating = false;
@@ -518,6 +586,7 @@ for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
 }
 
 (async () => {
+  if (!acquireLauncherLock()) process.exit(0);
   if (!ASSET) {
     launcherLog.error(
       `Unsupported platform ${process.platform}-${process.arch}; ` +
@@ -554,11 +623,7 @@ for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   }
   start();
   if (AUTO_UPDATE) {
-    updateLog.info(
-      CHECK_MS >= 60000
-        ? `Checking for updates every ${CHECK_MS / 60000} minute(s).`
-        : `Checking for updates every ${CHECK_MS / 1000} second(s).`
-    );
+    // Silent from here on: only real updates and new failures get log lines.
     updateTimer = setInterval(() => checkForUpdate(false), CHECK_MS);
   }
 })();

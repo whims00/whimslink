@@ -30,14 +30,19 @@ That's the whole install:
 `index.js` updates itself too: when a release includes a newer `index.js`, it
 verifies the SHA-256 checksum and syntax, replaces the launcher file, and
 relaunches itself (keeping the same process/panel lifetime and signals). Set
-`WHIMSLINK_UPDATE_LAUNCHER=false` to update only the binary. Launcher
-self-update is skipped when running from a git checkout so local development
+`WHIMSLINK_UPDATE_LAUNCHER=false` to update only the binary. Routine update
+checks are silent — the log only speaks up when a version is actually
+installed or a check starts failing. In a git checkout, launcher self-update
+is skipped while `index.js` has uncommitted changes, so local development
 isn't overwritten.
 
-> **Upgrading from an older launcher (e.g. `v0.1.0-build.16`):** versions from
-> before launcher self-update don't know how to replace themselves. Copy the
-> current `index.js` over the one on the server once; from then on launcher
-> updates are automatic.
+> **Upgrading from a very old launcher:** launchers from before launcher
+> self-update existed (e.g. `v0.1.0-build.16`) can't fetch a new `index.js`
+> themselves, but they *do* download the newest binary — and that binary
+> checks on startup whether the `index.js` next to it matches the latest
+> release, replaces it if not (SHA-256 verified), and hands over to the new
+> launcher. So old servers upgrade their launcher automatically within one
+> binary update cycle; no manual copy is needed.
 
 `index.js` has no dependencies (no `npm install`, not even `package.json`),
 so it works in a bare Node server/panel with `index.js` as the entrypoint.
