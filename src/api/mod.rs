@@ -17,6 +17,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(rest::dashboard))
         .route("/dashboard", get(rest::dashboard))
+        .route("/docs", get(rest::docs))
+        .route("/docs/", get(rest::docs))
         .route("/version", get(rest::version))
         .route("/v4/info", get(rest::info))
         .route("/v4/stats", get(rest::stats))
@@ -88,7 +90,8 @@ async fn auth(
 fn is_public_dashboard_route(method: &Method, path: &str) -> bool {
     // HEAD on the panel itself is the open tab's cheap version probe
     // (it reads x-dashboard-rev without downloading the page again).
-    (matches!(*method, Method::GET | Method::HEAD) && matches!(path, "/" | "/dashboard"))
+    (matches!(*method, Method::GET | Method::HEAD)
+        && matches!(path, "/" | "/dashboard" | "/docs" | "/docs/"))
         || (*method == Method::GET && matches!(path, "/healthz" | "/metrics"))
 }
 
@@ -110,8 +113,12 @@ mod tests {
         assert!(is_public_dashboard_route(&Method::GET, "/"));
         assert!(is_public_dashboard_route(&Method::GET, "/dashboard"));
         assert!(is_public_dashboard_route(&Method::GET, "/healthz"));
+        assert!(is_public_dashboard_route(&Method::GET, "/docs"));
+        assert!(is_public_dashboard_route(&Method::GET, "/docs/"));
         assert!(is_public_dashboard_route(&Method::HEAD, "/"));
         assert!(is_public_dashboard_route(&Method::HEAD, "/dashboard"));
+        assert!(is_public_dashboard_route(&Method::HEAD, "/docs"));
+        assert!(!is_public_dashboard_route(&Method::POST, "/docs"));
         assert!(!is_public_dashboard_route(&Method::HEAD, "/v4/stats"));
         assert!(!is_public_dashboard_route(&Method::HEAD, "/healthz"));
         assert!(is_public_dashboard_route(&Method::GET, "/metrics"));

@@ -89,10 +89,12 @@ All of these live in `config.example.toml` with comments:
 - `[fallback]` for the fallback source chain (`enabled`, `sources`, `mirror_official_albums`).
 - `[rate_limit]` with global, per-IP, per-route (`[[rate_limit.rules]]`) limits, independent windows/bursts, in-flight concurrency caps, trusted proxy headers and exempt paths.
 - `cache.disk_preset` (`off`, `small`, `balanced`, `large`, `panel`) for restart-heavy panels.
+- `[logging] level = "info"` accepts `error`, `warn`, `info`, `debug`, `trace`, `off`, friendly presets (`quiet`, `normal`, `verbose`, `everything`) or filter directives such as `"info,whimslink::ytstream=debug"`. `[logging.tags]` sets per-system levels, e.g. `youtube = "debug"` or `player = "warn"`.
 - `[logging] format = "json"` (or `json = true`) for structured JSON lines.
 - `player.prefetch_next` resolves the queued next track while the current one plays.
-- SIGHUP hot reloads log level, YouTube OAuth tokens/cookies and proxies without dropping sessions (`kill -HUP <pid>`).
+- SIGHUP hot reloads log level/tag overrides, YouTube OAuth tokens/cookies and proxies without dropping sessions (`kill -HUP <pid>`).
 - `GET /healthz` returns secret-free readiness, auth, tool, cache and last upstream error status. `GET /metrics` exposes Prometheus text metrics.
+- Built-in dashboard at `/` / `/dashboard` and documentation at `/docs` (both served by the node itself, no separate website needed).
 - `POST /v4/loadtracks`, `GET/POST /v4/loadstream`, numbered search prefixes such as `ytsearch5:query`, and `amsearch:` as an alias for `admsearch:`.
 
 ## Development

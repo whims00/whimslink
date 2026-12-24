@@ -40,6 +40,7 @@ pub async fn info(State(state): State<Arc<AppState>>) -> Json<Value> {
 }
 
 const DASHBOARD_HTML: &str = include_str!("../dashboard.html");
+const DOCS_HTML: &str = include_str!("../docs.html");
 /// Placeholder in the embedded panel that is replaced with the panel revision
 /// when the page is served, so a tab can tell which build it is running.
 const DASHBOARD_REV_PLACEHOLDER: &str = "__WHIMSLINK_PANEL_REV__";
@@ -86,6 +87,16 @@ pub async fn dashboard(headers: HeaderMap) -> Response {
     }
     let mut response = Html(dashboard_html()).into_response();
     response.headers_mut().extend(response_headers);
+    response
+}
+
+/// Public in-node documentation page. It has no state or secrets, so it is
+/// served without the node password just like the dashboard shell.
+pub async fn docs() -> Response {
+    let mut response = Html(DOCS_HTML).into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     response
 }
 
@@ -1188,6 +1199,15 @@ mod dashboard_tests {
         );
         let revalidated = dashboard(headers).await;
         assert_eq!(revalidated.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    #[tokio::test]
+    async fn docs_page_is_embedded_and_cache_revalidated() {
+        let response = docs().await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-cache");
+        assert!(DOCS_HTML.contains("WhimsLink docs"));
+        assert!(DOCS_HTML.contains("Logging levels"));
     }
 }
 
