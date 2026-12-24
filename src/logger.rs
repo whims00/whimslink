@@ -2,9 +2,10 @@
 use chrono::Local;
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 use std::{
+    collections::BTreeMap,
     fmt,
     io::{self, IsTerminal, Write},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, RwLock},
 };
 use tracing::{
     field::{Field, Visit},
@@ -13,11 +14,10 @@ use tracing::{
 use tracing_subscriber::{
     fmt::writer::MakeWriter,
     fmt::{format::Writer, FmtContext, FormatEvent, FormatFields},
-    layer::SubscriberExt,
+    layer::{Context, Filter, Layer, SubscriberExt},
     registry::LookupSpan,
-    reload,
     util::SubscriberInitExt,
-    EnvFilter, Registry,
+    EnvFilter,
 };
 
 // Every line looks like:  [12:34:56] [boot] › Loaded config.
@@ -349,8 +349,142 @@ where
     }
 }
 
-/// Sets up logging. Colors are off when piped to a file or when NO_COLOR is set.
-static RELOAD_HANDLE: OnceLock<reload::Handle<EnvFilter, Registry>> = OnceLock::new();
+static FILTER_STATE: OnceLock<Arc<RwLock<FilterState>>> = OnceLock::new();
+
+fn level_verbosity(level: Level) -> u8 {
+    match level {
+        Level::ERROR => 1,
+        Level::WARN => 2,
+        Level::INFO => 3,
+        Level::DEBUG => 4,
+        Level::TRACE => 5,
+    }
+}
+
+fn level_allows(level: &Level, max: Option<Level>) -> bool {
+    max.map_or(false, |max| level_verbosity(*level) <= level_verbosity(max))
+}
+
+struct FilterState {
+    global: EnvFilter,
+    tags: BTreeMap<String, Option<Level>>,
+    max_tag_level: Option<Level>,
+}
+
+impl FilterState {
+    fn from_config(config: &crate::config::LoggingConfig) -> Result<Self, String> {
+        if !crate::config::log_level_is_valid(&config.level) {
+            return Err(format!(
+                "invalid logging.level {:?}; use error, warn, info, debug, trace, off, or a filter directive",
+                config.level
+            ));
+        }
+        let level = crate::config::normalize_log_level(&config.level);
+        let global = EnvFilter::try_new(&level)
+            .map_err(|error| format!("invalid logging.level {:?}: {error}", config.level))?;
+        let mut tags = BTreeMap::new();
+        let mut max_tag_level: Option<Level> = None;
+        for (raw_tag, raw_level) in &config.tags {
+            let tag = raw_tag.trim().to_ascii_lowercase();
+            if tag.is_empty() {
+                continue;
+            }
+            let parsed = crate::config::parse_log_tag_level(raw_level).ok_or_else(|| {
+                format!(
+                    "invalid logging.tags.{tag} = {raw_level:?}; use error, warn, info, debug, trace, or off"
+                )
+            })?;
+            if let Some(level) = parsed {
+                if max_tag_level
+                    .map_or(true, |current| level_verbosity(level) > level_verbosity(current))
+                {
+                    max_tag_level = Some(level);
+                }
+            }
+            tags.insert(tag, parsed);
+        }
+        Ok(Self {
+            global,
+            tags,
+            max_tag_level,
+        })
+    }
+
+    fn fallback() -> Self {
+        Self {
+            global: EnvFilter::new("info"),
+            tags: BTreeMap::new(),
+            max_tag_level: None,
+        }
+    }
+
+    /// Dotted tags such as `voice.gateway` can be overridden by their
+    /// shortened name (`voice = "debug"`) too, matching how colours are chosen.
+    fn tag_level(&self, tag: &str) -> Option<Option<Level>> {
+        if let Some(level) = self.tags.get(tag) {
+            return Some(*level);
+        }
+        let base = tag.split('.').next().unwrap_or(tag);
+        self.tags.get(base).copied()
+    }
+}
+
+#[derive(Clone)]
+struct LogFilter {
+    state: Arc<RwLock<FilterState>>,
+}
+
+#[derive(Default)]
+struct EventTag {
+    tag: Option<String>,
+}
+
+impl Visit for EventTag {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "tag" {
+            self.tag = Some(value.to_string());
+        }
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if field.name() == "tag" {
+            self.tag = Some(format!("{value:?}").trim_matches('"').to_string());
+        }
+    }
+}
+
+impl<S> Filter<S> for LogFilter {
+    fn enabled(&self, meta: &Metadata<'_>, cx: &Context<'_, S>) -> bool {
+        let state = self.state.read().unwrap_or_else(|error| error.into_inner());
+        if state.global.enabled(meta, cx.clone()) {
+            return true;
+        }
+        state
+            .max_tag_level
+            .map_or(false, |max| level_allows(meta.level(), Some(max)))
+    }
+
+    fn event_enabled(&self, event: &Event<'_>, cx: &Context<'_, S>) -> bool {
+        let state = self.state.read().unwrap_or_else(|error| error.into_inner());
+        let mut fields = EventTag::default();
+        event.record(&mut fields);
+        let tag = fields
+            .tag
+            .unwrap_or_else(|| default_tag(event.metadata().target()))
+            .to_lowercase();
+        if let Some(level) = state.tag_level(&tag) {
+            return level_allows(event.metadata().level(), level);
+        }
+        state.global.enabled(event.metadata(), cx.clone())
+    }
+}
+
+fn install_filter(config: &crate::config::LoggingConfig) -> LogFilter {
+    let state = FilterState::from_config(config).unwrap_or_else(|_| FilterState::fallback());
+    let state = Arc::new(RwLock::new(state));
+    let _ = FILTER_STATE.set(Arc::clone(&state));
+    LogFilter { state }
+}
 
 pub fn normalize_format(format: &str, json: bool) -> &'static str {
     if json {
@@ -362,21 +496,25 @@ pub fn normalize_format(format: &str, json: bool) -> &'static str {
     }
 }
 
-/// Initialises the logger with the configured level and text/json format.
-/// The filter is installed through a reload handle so SIGHUP can change the
-/// log level without restarting the server.
+/// Sets up logging with the configured global level, per-tag overrides and
+/// text/json format. Colors are off when piped to a file or when NO_COLOR is set.
+/// The filter state can be swapped at runtime by SIGHUP without a restart.
 pub fn init_with_config(config: &crate::config::LoggingConfig) {
     let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     let truecolor = std::env::var("COLORTERM")
         .map(|v| v.contains("truecolor") || v.contains("24bit"))
         .unwrap_or(false);
     let format = normalize_format(&config.format, config.json);
-    let filter = EnvFilter::try_new(&config.level).unwrap_or_else(|_| EnvFilter::new("info"));
-    let (filter, handle) = reload::Layer::new(filter);
-    let _ = RELOAD_HANDLE.set(handle);
-    let registry = tracing_subscriber::registry().with(filter);
+    let filter = install_filter(config);
+    let registry = tracing_subscriber::registry();
     if format == "json" {
-        registry.with(tracing_subscriber::fmt::layer().json()).init();
+        registry
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .json()
+                    .with_filter(filter),
+            )
+            .init();
         return;
     }
     // In-place redraws (indicatif) look right on a real terminal, but hosting
@@ -394,25 +532,30 @@ pub fn init_with_config(config: &crate::config::LoggingConfig) {
             .with(
                 tracing_subscriber::fmt::layer()
                     .event_format(Pretty { color, truecolor })
-                    .with_writer(InteractiveMakeWriter { output }),
+                    .with_writer(InteractiveMakeWriter { output })
+                    .with_filter(filter),
             )
             .init();
     } else {
         registry
-            .with(tracing_subscriber::fmt::layer().event_format(Pretty { color, truecolor }))
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .event_format(Pretty { color, truecolor })
+                    .with_filter(filter),
+            )
             .init();
     }
 }
 
-/// Updates the active log filter at runtime (SIGHUP hot reload).
-pub fn reload_level(level: &str) -> Result<(), String> {
-    let Some(handle) = RELOAD_HANDLE.get() else {
+/// Updates the active log filter and per-tag overrides at runtime (SIGHUP
+/// hot reload). Invalid config keeps the existing filter.
+pub fn reload_logging(config: &crate::config::LoggingConfig) -> Result<(), String> {
+    let Some(state) = FILTER_STATE.get() else {
         return Err("logger has not been initialised yet".into());
     };
-    let filter = EnvFilter::try_new(level).map_err(|error| format!("invalid log level {level:?}: {error}"))?;
-    handle
-        .reload(filter)
-        .map_err(|error| format!("could not install log level {level:?}: {error}"))
+    let next = FilterState::from_config(config)?;
+    *state.write().unwrap_or_else(|error| error.into_inner()) = next;
+    Ok(())
 }
 
 fn interactive_logs_enabled() -> bool {
@@ -800,6 +943,51 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn per_tag_levels_override_the_global_filter() {
+        let config = crate::config::LoggingConfig {
+            level: "info".into(),
+            tags: BTreeMap::from([
+                ("youtube".to_string(), "debug".to_string()),
+                ("player".to_string(), "warn".to_string()),
+                ("http".to_string(), "off".to_string()),
+            ]),
+            ..Default::default()
+        };
+        let filter = LogFilter {
+            state: Arc::new(RwLock::new(FilterState::from_config(&config).unwrap())),
+        };
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .event_format(Pretty {
+                    color: false,
+                    truecolor: false,
+                })
+                .with_writer(BufferWriter(bytes.clone()))
+                .with_filter(filter),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(tag = "youtube", "youtube info shown");
+            tracing::debug!(tag = "youtube", "youtube debug shown");
+            tracing::info!(tag = "player", "player info hidden");
+            tracing::warn!(tag = "player", "player warn shown");
+            tracing::debug!(tag = "http", "http debug hidden");
+            tracing::warn!(tag = "http", "http warn hidden");
+            tracing::debug!(tag = "resolve", "global debug hidden");
+            tracing::info!(tag = "resolve", "global info shown");
+        });
+        let output = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("youtube info shown"), "{output:?}");
+        assert!(output.contains("youtube debug shown"), "{output:?}");
+        assert!(!output.contains("player info hidden"), "{output:?}");
+        assert!(output.contains("player warn shown"), "{output:?}");
+        assert!(!output.contains("http debug hidden"), "{output:?}");
+        assert!(!output.contains("http warn hidden"), "{output:?}");
+        assert!(!output.contains("global debug hidden"), "{output:?}");
+        assert!(output.contains("global info shown"), "{output:?}");
     }
 
     #[test]

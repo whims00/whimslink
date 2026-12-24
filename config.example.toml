@@ -147,13 +147,22 @@ flush_interval_seconds = 60
 disk_preset = ""
 
 [logging]
-# Standard log filter: error, warn, info (default), debug, trace - or module
-# directives such as "info,whimslink::ytstream=debug". Env override: WHIMSLINK_LOG.
+# Overall log level: error, warn, info (default), debug, trace, or off.
+# Friendly presets are also accepted: quiet (= warn), normal (= info),
+# verbose (= debug), and everything (= trace). Advanced module directives
+# still work too, e.g. "info,whimslink::ytstream=debug".
+# Env override: WHIMSLINK_LOG.
 level = "info"
 # "text" for the normal coloured console lines, or "json" for structured
 # one-object-per-line logs (JSON Lines). Also supports json = true.
 format = "text"
 json = false
+# Per-system log levels override `level` for specific [tags] shown in the log:
+# error, warn, info, debug, trace, or off. Uncomment the ones you want.
+[logging.tags]
+# youtube = "debug"
+# player = "warn"
+# http = "off"
 
 # Crossfade: blend the end of a track into the start of the next one. The
 # client has to send the upcoming track ahead of time as `nextTrack` in the

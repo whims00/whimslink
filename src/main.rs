@@ -447,10 +447,15 @@ async fn main() {
                         {
                             warn!(tag = "config", "Hot reload: logging.format changes take effect after a restart; keeping the current format.");
                         }
-                        if let Err(error) = logger::reload_level(&new_config.logging.level) {
-                            warn!(tag = "config", "Hot reload: {error}; keeping the existing log level.");
+                        if let Err(error) = logger::reload_logging(&new_config.logging) {
+                            warn!(tag = "config", "Hot reload: {error}; keeping the existing log filter.");
                         } else {
-                            info!(tag = "config", "Hot reload: log level set to {}.", new_config.logging.level);
+                            info!(
+                                tag = "config",
+                                "Hot reload: log level set to {} ({} per-tag override(s)).",
+                                config::normalize_log_level(&new_config.logging.level),
+                                new_config.logging.tags.len()
+                            );
                         }
                         let youtube_summary = state
                             .youtube

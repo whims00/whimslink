@@ -1,6 +1,6 @@
 // whimslink/src/config.rs
 use serde::Deserialize;
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 pub const CONFIG_PATH: &str = "config.toml";
 const LEGACY_CONFIG_PATH: &str = "whimslink.toml";
@@ -238,6 +238,45 @@ pub struct LoggingConfig {
     pub format: String,
     /// Optional boolean alias for format = "json" when true.
     pub json: bool,
+    /// Per-tag level overrides: tag name -> error/warn/info/debug/trace/off.
+    pub tags: BTreeMap<String, String>,
+}
+
+/// Friendly aliases for `[logging] level`, mapped to tracing filter levels.
+pub fn normalize_log_level(level: &str) -> String {
+    let trimmed = level.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "normal" | "standard" | "default" => "info".into(),
+        "quiet" | "minimal" => "warn".into(),
+        "verbose" | "detailed" => "debug".into(),
+        "everything" => "trace".into(),
+        "error" | "warn" | "info" | "debug" | "trace" | "off" => lower,
+        _ => trimmed.to_string(),
+    }
+}
+
+/// True when a `[logging] level` is a known level preset, a single standard
+/// level, or an EnvFilter directive list.
+pub fn log_level_is_valid(level: &str) -> bool {
+    let normalized = normalize_log_level(level);
+    let lower = normalized.to_ascii_lowercase();
+    let plain_level = matches!(
+        lower.as_str(),
+        "error" | "warn" | "info" | "debug" | "trace" | "off"
+    );
+    let directive =
+        normalized.contains(',') || normalized.contains('=') || normalized.contains("::");
+    (plain_level || directive) && tracing_subscriber::EnvFilter::try_new(&normalized).is_ok()
+}
+
+/// Parses a per-tag level. `Some(None)` means `off`; `None` is invalid.
+pub fn parse_log_tag_level(level: &str) -> Option<Option<tracing::Level>> {
+    let trimmed = level.trim();
+    if trimmed.eq_ignore_ascii_case("off") {
+        return Some(None);
+    }
+    trimmed.parse::<tracing::Level>().ok().map(Some)
 }
 
 /// Fallback source chain used when the primary source cannot resolve or
@@ -476,6 +515,7 @@ impl Default for LoggingConfig {
             level: "info".into(),
             format: "text".into(),
             json: false,
+            tags: BTreeMap::new(),
         }
     }
 }
@@ -558,6 +598,10 @@ impl Config {
         collect_leaf_paths(&value, "", &mut keys);
         let mut warnings = Vec::new();
         for key in keys {
+            // [logging.tags] is an open map of tag names -> levels.
+            if key.starts_with("logging.tags.") {
+                continue;
+            }
             if !known.contains(&key) {
                 let suggestion = closest_key(&key, known);
                 let suffix = suggestion
@@ -589,6 +633,22 @@ impl Config {
             other => warnings.push(format!(
                 "logging.format = {other:?} is not text or json; using text."
             )),
+        }
+        if !log_level_is_valid(&self.logging.level) {
+            warnings.push(format!(
+                "logging.level = {:?} is not a valid level or filter; using info.",
+                self.logging.level
+            ));
+        }
+        for (tag, level) in &self.logging.tags {
+            if tag.trim().is_empty() {
+                warnings.push("logging.tags contains an empty tag name; it will be ignored.".into());
+            } else if parse_log_tag_level(level).is_none() {
+                warnings.push(format!(
+                    "logging.tags.{} = {level:?} is not a valid level; use error, warn, info, debug, trace, or off.",
+                    tag.trim()
+                ));
+            }
         }
         if self.rate_limit.enabled
             && self.rate_limit.max_requests == 0
@@ -1119,6 +1179,50 @@ per_ip = true
         assert!(parsed.rate_limit.enabled);
         assert_eq!(parsed.rate_limit.rules.len(), 1);
         assert_eq!(parsed.server.public_port, Some(8443));
+    }
+
+    #[test]
+    fn logging_presets_and_per_tag_levels_parse_and_validate() {
+        let raw = r#"
+[logging]
+level = "verbose"
+
+[logging.tags]
+youtube = "debug"
+player = "warn"
+http = "off"
+"#;
+        let warnings = Config::validate_raw(raw);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let parsed: Config = toml::from_str(raw).unwrap();
+        assert_eq!(normalize_log_level(&parsed.logging.level), "debug");
+        assert_eq!(normalize_log_level("quiet"), "warn");
+        assert_eq!(normalize_log_level("normal"), "info");
+        assert_eq!(normalize_log_level("everything"), "trace");
+        assert_eq!(parsed.logging.tags.get("youtube").map(String::as_str), Some("debug"));
+        assert_eq!(parse_log_tag_level("off"), Some(None));
+        assert_eq!(parse_log_tag_level("warn"), Some(Some(tracing::Level::WARN)));
+
+        let mut cfg = parsed.clone();
+        cfg.logging.tags.insert("youtube".into(), "loud".into());
+        cfg.logging.tags.insert("".into(), "debug".into());
+        let warnings = cfg.validate();
+        assert!(
+            warnings.iter().any(|warning| warning.contains("logging.tags.youtube")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|warning| warning.contains("empty tag name")),
+            "{warnings:?}"
+        );
+
+        cfg = Config::default();
+        cfg.logging.level = "not-a-level".into();
+        let warnings = cfg.validate();
+        assert!(
+            warnings.iter().any(|warning| warning.contains("logging.level")),
+            "{warnings:?}"
+        );
     }
 
     #[test]
