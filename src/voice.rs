@@ -401,6 +401,28 @@ async fn run_voice(
     while audio_rx.try_recv().is_ok() {}
 }
 
+/// Builds the voice gateway WebSocket URL. Discord returns a bare
+/// host:port endpoint, and an HTTP request target without the root slash is
+/// rejected by Cloudflare with 400 Bad Request.
+fn voice_gateway_url(endpoint: &str) -> String {
+    let endpoint = endpoint.trim();
+    let (authority_and_path, query) = endpoint.split_once('?').unwrap_or((endpoint, ""));
+    let scheme_end = authority_and_path.find("://").map_or(0, |index| index + 3);
+    let has_path = authority_and_path[scheme_end..].contains('/');
+    let base = if has_path {
+        authority_and_path.to_string()
+    } else {
+        format!("{authority_and_path}/")
+    };
+    let query = query
+        .split('&')
+        .filter(|parameter| !parameter.is_empty() && !parameter.starts_with("v="))
+        .chain(std::iter::once("v=8"))
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{base}?{query}")
+}
+
 async fn voice_session(
     credentials: &VoiceCredentials,
     audio_rx: &mut mpsc::Receiver<VoiceCommand>,
@@ -408,15 +430,16 @@ async fn voice_session(
     status: &watch::Sender<VoiceStatus>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> SessionEnd {
-    let endpoint = credentials.endpoint.trim();
-    if endpoint.is_empty() {
+    let raw_endpoint = credentials.endpoint.trim();
+    if raw_endpoint.is_empty() {
         return SessionEnd::Closed("empty voice endpoint".into());
     }
-    let url = if endpoint.starts_with("wss://") || endpoint.starts_with("ws://") {
-        format!("{endpoint}?v=8")
+    let endpoint_url = if raw_endpoint.starts_with("wss://") || raw_endpoint.starts_with("ws://") {
+        raw_endpoint.to_string()
     } else {
-        format!("wss://{endpoint}?v=8")
+        format!("wss://{raw_endpoint}")
     };
+    let url = voice_gateway_url(&endpoint_url);
 
     let socket = match timeout(Duration::from_secs(15), connect_async(&url)).await {
         Ok(Ok((socket, _response))) => socket,
@@ -1163,6 +1186,26 @@ impl DaveState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_gateway_url_uses_root_path_when_endpoint_has_no_path() {
+        assert_eq!(
+            voice_gateway_url("wss://c-syd01.discord.media:2053"),
+            "wss://c-syd01.discord.media:2053/?v=8"
+        );
+    }
+
+    #[test]
+    fn voice_gateway_url_preserves_endpoint_path_and_replaces_version() {
+        assert_eq!(
+            voice_gateway_url("seas.discord.media:443/1549548948367212697?v=4"),
+            "seas.discord.media:443/1549548948367212697?v=8"
+        );
+        assert_eq!(
+            voice_gateway_url("wss://c-cph03-81008e48.discord.media:2096"),
+            "wss://c-cph03-81008e48.discord.media:2096/?v=8"
+        );
+    }
 
     #[test]
     fn opus_durations_match_the_toc() {
