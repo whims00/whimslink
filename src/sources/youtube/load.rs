@@ -233,12 +233,12 @@ impl YoutubeSource {
         }
         let body = match kind {
             SearchKind::Music => json!({
-                "context": {"client": {"clientName": "WEB_REMIX", "clientVersion": super::MUSIC_CLIENT_VERSION, "hl": "en", "gl": "US"}},
+                "context": {"client": {"clientName": "WEB_REMIX", "clientVersion": super::MUSIC_CLIENT_VERSION, "userAgent": super::SEARCH_USER_AGENT, "hl": "en", "gl": "US"}},
                 "query": query,
                 "params": super::MUSIC_SONGS_PARAMS,
             }),
             SearchKind::Video => json!({
-                "context": {"client": {"clientName": "WEB", "clientVersion": WEB_CLIENT_VERSION, "hl": "en", "gl": "US"}},
+                "context": {"client": {"clientName": "WEB", "clientVersion": WEB_CLIENT_VERSION, "userAgent": super::SEARCH_USER_AGENT, "hl": "en", "gl": "US"}},
                 "query": query,
             }),
         };
@@ -274,7 +274,7 @@ impl YoutubeSource {
         limit: usize,
     ) -> Result<Value, String> {
         let body = json!({
-            "context": {"client": {"clientName": "WEB", "clientVersion": WEB_CLIENT_VERSION, "hl": "en", "gl": "US"}},
+            "context": {"client": {"clientName": "WEB", "clientVersion": WEB_CLIENT_VERSION, "userAgent": super::SEARCH_USER_AGENT, "hl": "en", "gl": "US"}},
             "browseId": format!("VL{list}"),
         });
         let payload = self.post_json(BROWSE_URL, &body, SearchKind::Video).await?;

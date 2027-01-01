@@ -1322,6 +1322,22 @@ pub(super) async fn spawn_with_retry(
     }
 }
 
+/// True when the configured yt-dlp binary can be found: either an explicit
+/// path or a bare command name resolved against PATH.
+fn yt_dlp_available(config: &AudioConfig) -> bool {
+    let path = config.ytdlp_path.trim();
+    if path.is_empty() {
+        return false;
+    }
+    if path.contains('/') {
+        return std::path::Path::new(path).is_file();
+    }
+    match std::env::var("PATH") {
+        Ok(paths) => std::env::split_paths(&paths).any(|dir| dir.join(path).is_file()),
+        Err(_) => false,
+    }
+}
+
 /// Global cap on simultaneously running audio pipelines. Each pipeline is
 /// an ffmpeg process tree (plus yt-dlp for some modes), so an unbounded
 /// number of players exhausts the OS per-user process/thread limit long
@@ -1638,12 +1654,40 @@ async fn start_pipeline(
     } else {
         &[StreamMode::Direct]
     };
+    // yt-dlp is only the safety net; when the configured binary is absent
+    // the YtdlpPipe mode can never start, so drop it instead of letting a
+    // spawn error masquerade as a playback failure.
+    let mut effective: Vec<StreamMode> = modes.to_vec();
+    if effective.contains(&StreamMode::YtdlpPipe) && !yt_dlp_available(config) {
+        effective.retain(|mode| *mode != StreamMode::YtdlpPipe);
+    }
+    let modes: &[StreamMode] = &effective;
     let mut failures: Vec<String> = Vec::new();
     for (index, mode) in modes.iter().enumerate() {
         if *mode != StreamMode::NativeOpus && slot.is_none() {
             slot = acquire_pipeline_slot(config).await?;
         }
-        let mut pipeline = spawn_pipeline(track, seek_ms, volume, config, auth, *mode, stream).await?;
+        let mut pipeline = match spawn_pipeline(track, seek_ms, volume, config, auth, *mode, stream).await {
+            Ok(pipeline) => pipeline,
+            Err(error) => {
+                // A mode that cannot even start (missing ffmpeg/yt-dlp
+                // binary, an unusable YouTube id, a config error) is a
+                // mode failure: record it and try the next mode instead
+                // of aborting the chain and discarding the earlier
+                // failures.
+                let first_line = error.lines().next().unwrap_or("unknown error").to_string();
+                if index + 1 < modes.len() {
+                    warn!(
+                        tag = "player",
+                        "{:?} could not start ({first_line}). Trying {:?}.",
+                        mode,
+                        modes[index + 1]
+                    );
+                }
+                failures.push(format!("{mode:?}: {first_line}"));
+                continue;
+            }
+        };
         let wait = Duration::from_secs(config.start_timeout_seconds.max(1));
         let failure = match timeout(wait, pipeline.events.recv()).await {
             Ok(Some(AudioEvent::Frame(frame))) => {

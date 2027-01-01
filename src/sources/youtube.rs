@@ -17,7 +17,7 @@ use crate::{
 use reqwest::{header, StatusCode};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -35,8 +35,14 @@ const WEB_CLIENT_VERSION: &str = "2.20240101.00.00";
 const MUSIC_CLIENT_VERSION: &str = "1.20240101.01.00";
 /// YouTube Music "songs" filter. Structured rows include artist and duration,
 /// which makes matching both faster and more accurate than raw video search.
-const MUSIC_SONGS_PARAMS: &str = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D";
+const MUSIC_SONGS_PARAMS: &str = "EgWKAQIIAWoKEAkQBRAKEAMQBA==";
 const MAX_RETRY_DELAY_MS: u64 = 4_000;
+
+/// Browser user agent sent on search requests and echoed in the InnerTube
+/// client context. YouTube rejects bot-like requests that carry no user
+/// agent or no `userAgent` context field.
+pub(crate) const SEARCH_USER_AGENT: &str =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.1";
 
 /// Words that describe a YouTube upload, not the recording. Removed before
 /// comparing titles so "(Official Video)" does not dilute a perfect match.
@@ -330,6 +336,7 @@ impl YoutubeSource {
                     "client": {
                         "clientName": "WEB_REMIX",
                         "clientVersion": MUSIC_CLIENT_VERSION,
+                        "userAgent": SEARCH_USER_AGENT,
                         "hl": "en",
                         "gl": "US"
                     }
@@ -342,6 +349,7 @@ impl YoutubeSource {
                     "client": {
                         "clientName": "WEB",
                         "clientVersion": WEB_CLIENT_VERSION,
+                        "userAgent": SEARCH_USER_AGENT,
                         "hl": "en",
                         "gl": "US"
                     }
@@ -399,7 +407,11 @@ impl YoutubeSource {
 
         let mut last_error = String::from("YouTube search failed.");
         let mut made_attempt = false;
+        // Set when the upstream answers 401: the search needs a YouTube
+        // session (OAuth, cookies, or the device sign-in flow).
+        let mut login_required = false;
         let mut last_proxy = order.first().copied().unwrap_or(0);
+        let mut proxy_queue: VecDeque<usize> = order.iter().copied().collect();
         for attempt in 0..self.attempts {
             if attempt > 0 {
                 tokio::time::sleep(backoff(attempt - 1, 150, MAX_RETRY_DELAY_MS)).await;
@@ -412,17 +424,28 @@ impl YoutubeSource {
                 );
             }
 
-            let proxy = order[attempt % order.len().max(1)];
+            let proxy = match proxy_queue.pop_front() {
+                Some(proxy) => proxy,
+                None => order.last().copied().unwrap_or(0),
+            };
             last_proxy = proxy;
             let mut request = pool
                 .client(proxy)
                 .post(url)
                 .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-                .header(header::CONTENT_TYPE, "application/json");
-            if kind == SearchKind::Music {
-                request = request
-                    .header(header::ORIGIN, "https://music.youtube.com")
-                    .header(header::REFERER, "https://music.youtube.com/");
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::USER_AGENT, SEARCH_USER_AGENT);
+            match kind {
+                SearchKind::Music => {
+                    request = request
+                        .header(header::ORIGIN, "https://music.youtube.com")
+                        .header(header::REFERER, "https://music.youtube.com/");
+                }
+                SearchKind::Video => {
+                    request = request
+                        .header(header::ORIGIN, "https://www.youtube.com")
+                        .header(header::REFERER, "https://www.youtube.com/");
+                }
             }
             let request = request.json(body);
 
@@ -437,27 +460,46 @@ impl YoutubeSource {
                 }
             };
             let status = response.status();
-            if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-                let retry_after = response
-                    .headers()
-                    .get(header::RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .map(|seconds| seconds.saturating_mul(1000))
-                    .unwrap_or(MAX_RETRY_DELAY_MS)
-                    .min(MAX_RETRY_DELAY_MS);
+            // 429/5xx (Retry-After honoured) and 401/403 (YouTube bot
+            // detection / sign-in prompts) are retried; any other
+            // non-success status is not transient and stops the retry loop.
+            if status == StatusCode::TOO_MANY_REQUESTS
+                || status.is_server_error()
+                || status == StatusCode::FORBIDDEN
+                || status == StatusCode::UNAUTHORIZED
+            {
+                let retry_after = if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                    response
+                        .headers()
+                        .get(header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .map(|seconds| seconds.saturating_mul(1000))
+                        .unwrap_or(MAX_RETRY_DELAY_MS)
+                        .min(MAX_RETRY_DELAY_MS)
+                } else {
+                    MAX_RETRY_DELAY_MS
+                };
                 drop(response);
                 last_error = format!("YouTube search returned HTTP {status}.");
+                if status == StatusCode::UNAUTHORIZED {
+                    login_required = true;
+                }
                 pool.mark_failure(proxy, &last_error);
                 made_attempt = true;
                 drop(_slot.take());
-                tokio::time::sleep(Duration::from_millis(retry_after)).await;
+                if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                    tokio::time::sleep(Duration::from_millis(retry_after)).await;
+                }
                 continue;
             }
             if !status.is_success() {
-                self.breaker.record_failure();
-                pool.mark_failure(proxy, &format!("HTTP {status}"));
-                return Err(format!("YouTube search returned HTTP {status}."));
+                // Non-transient client error: stop retrying this call, but
+                // still record exactly one breaker outcome below.
+                last_error = format!("YouTube search returned HTTP {status}.");
+                made_attempt = true;
+                drop(_slot.take());
+                break;
             }
 
             let payload: Value = match response.json().await {
@@ -479,7 +521,7 @@ impl YoutubeSource {
             pool.mark_failure(last_proxy, &last_error);
         }
         let mut message = last_error;
-        if message.to_ascii_lowercase().contains("login_required") {
+        if login_required || message.to_ascii_lowercase().contains("login_required") {
             message.push_str(" Run `whimslink get-oauth-token android-vr` (or `tv`), set cookies, or configure [sources.youtube].proxies.");
         }
         Err(message)
@@ -910,6 +952,14 @@ fn match_score(profile: &TrackProfile<'_>, video: &Video) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn music_songs_params_is_raw_base64() {
+        // The search request body is JSON, so the "songs" filter must be
+        // the plain base64 value, not its percent-encoded form.
+        assert_eq!(MUSIC_SONGS_PARAMS, "EgWKAQIIAWoKEAkQBRAKEAMQBA==");
+        assert!(!MUSIC_SONGS_PARAMS.contains('%'));
+    }
 
     fn source_track() -> Track {
         Track {
